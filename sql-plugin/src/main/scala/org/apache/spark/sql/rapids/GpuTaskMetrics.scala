@@ -122,7 +122,7 @@ class GpuTaskMetrics extends Serializable with Logging {
     GpuTaskMetrics.decDiskBytesAllocated(bytes)
   }
 
-  private val metrics = Map[String, AccumulatorV2[_, _]](
+  @transient private lazy val metrics = Map[String, AccumulatorV2[_, _]](
     "gpuTime" -> semaphoreHoldingTime,
     "gpuSemaphoreWait" -> semWaitTimeNs,
     "gpuRetryCount" -> retryCount,
@@ -301,8 +301,10 @@ class GpuTaskMetrics extends Serializable with Logging {
   }
 
   def recordOnGpuTasksWaitingNumber(num: Int): Unit = {
-    onGpuTasksInWaitingQueueAvgCount.add(num)
-    onGpuTasksInWaitingQueueMaxCount.add(num)
+    if (num > 0) {
+      onGpuTasksInWaitingQueueAvgCount.add(num)
+      onGpuTasksInWaitingQueueMaxCount.add(num)
+    }
   }
 
   def recordConcurrentGpuTasks(currentConcurrentTasks: Long): Unit = {
