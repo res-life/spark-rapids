@@ -229,6 +229,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
       if (projectList.nonEmpty) GpuProjectExec(projectList, plan)() else plan
     }
 
+    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(sparkSession.sparkContext) {
     writeAndCommit(job, description, committer) {
       val (rdd, concurrentOutputWriterSpec) = if (orderingMatched) {
         (empty2NullPlan.executeColumnar(), None)
@@ -319,6 +320,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
         })
       ret
     }
+    }
   }
 
   private def writeAndCommit(
@@ -361,6 +363,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
     val committer = writeFilesSpec.committer
     val description = writeFilesSpec.description
 
+    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(session.sparkContext) {
     writeAndCommit(job, description, committer) {
       // columnar write
       val rdd = planForWrites.executeColumnarWrite(writeFilesSpec)
@@ -381,6 +384,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
           ret(index) = writeTaskResult
         })
       ret
+    }
     }
   }
 
