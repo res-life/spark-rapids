@@ -195,6 +195,7 @@ object GpuFileFormatWriter extends Logging {
     }
     val concurrentWritersEnabled = maxWriters > 0 && sortColumns.isEmpty
 
+    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(sparkSession.sparkContext) {
     try {
       val (rdd, concurrentOutputWriterSpec) = if (orderingMatched) {
         (empty2NullPlan.executeColumnar(), None)
@@ -306,6 +307,7 @@ object GpuFileFormatWriter extends Logging {
       logError(s"Aborting job ${description.uuid}.", cause)
       committer.abortJob(job)
       throw new SparkException("Job aborted.", cause)
+    }
     }
   }
 
