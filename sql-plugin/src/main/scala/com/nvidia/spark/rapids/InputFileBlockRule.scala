@@ -32,9 +32,26 @@ import org.apache.spark.sql.rapids.{GpuInputFileBlockLength, GpuInputFileBlockSt
 object InputFileBlockRule {
   private type PlanMeta = SparkPlanMeta[SparkPlan]
 
+  private def hasCpuFileScan(plan: PlanMeta): Boolean = {
+    plan.wrapped match {
+      case _: FileSourceScanExec | _: BatchScanExec => !plan.canThisBeReplaced
+      case _: BroadcastExchangeLike => false
+      case _ =>
+        val cps = plan.childPlans
+        val n = cps.length
+        var i = 0
+        while (i < n) {
+          if (hasCpuFileScan(cps(i))) return true
+          i += 1
+        }
+        false
+    }
+  }
+
   def apply(plan: PlanMeta): Unit = {
     // key: the SparkPlanMeta where has the first input_file_xxx expression
     // value: an array of the SparkPlanMeta chain [SparkPlan (with first input_file_xxx), FileScan)
+    if (!hasCpuFileScan(plan)) return
     val resultOps = mutable.LinkedHashMap[PlanMeta, ArrayBuffer[PlanMeta]]()
     recursivelyResolve(plan, None, resultOps)
 

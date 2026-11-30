@@ -458,7 +458,8 @@ object GpuOverrides extends Logging {
     listeners.clear()
   }
 
-  private def convertPartToGpuIfPossible(part: Partitioning, conf: RapidsConf): Partitioning = {
+  private[rapids] def convertPartToGpuIfPossible(
+      part: Partitioning, conf: RapidsConf): Partitioning = {
     part match {
       case _: GpuPartitioning => part
       case _ =>
@@ -1291,23 +1292,101 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
   }(sparkPlan)
 
   private def updateForAdaptivePlan(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
-    if (plan.conf.adaptiveExecutionEnabled) {
-      // AQE can cause Spark to inject undesired CPU shuffles into the plan because GPU and CPU
-      // distribution expressions are not semantically equal.
-      var newPlan = GpuOverrides.removeExtraneousShuffles(plan, conf)
+    if (!plan.conf.adaptiveExecutionEnabled) return plan
+    val doReuseFixup = conf.isAqeExchangeReuseFixupEnabled && plan.conf.exchangeReuseEnabled
 
-      // Some Spark implementations are caching CPU exchanges for reuse which can be problematic
-      // when the RAPIDS Accelerator replaces the original exchange.
-      if (conf.isAqeExchangeReuseFixupEnabled && plan.conf.exchangeReuseEnabled) {
-        newPlan = GpuOverrides.fixupCpuReusedExchanges(newPlan)
+    def outputTypesMatch(a: Seq[Attribute], b: Seq[Attribute]): Boolean = {
+      val len = a.length
+      if (len != b.length) return false
+      var i = 0
+      while (i < len) {
+        if (a(i).dataType != b(i).dataType) return false
+        i += 1
       }
-
-      // AQE can cause ReusedExchangeExec instance to cache the wrong aggregation buffer type
-      // compared to the desired buffer type from a reused GPU shuffle.
-      GpuOverrides.fixupReusedExchangeOutputs(newPlan)
-    } else {
-      plan
+      true
     }
+
+    def transformBottomUp(node: SparkPlan): SparkPlan = {
+      val children = node.children
+      val n = children.length
+      var cur = node
+      if (n == 1) {
+        val oldC = children.head
+        val newC = transformBottomUp(oldC)
+        if (newC ne oldC) cur = node.withNewChildren(Array(newC))
+      } else if (n > 1) {
+        var newChildren: Array[SparkPlan] = null
+        var i = 0
+        while (i < n) {
+          val oldC = children(i)
+          val newC = transformBottomUp(oldC)
+          if (newC ne oldC) {
+            if (newChildren == null) {
+              newChildren = new Array[SparkPlan](n)
+              var j = 0
+              while (j < i) {
+                newChildren(j) = children(j)
+                j += 1
+              }
+            }
+            newChildren(i) = newC
+          } else if (newChildren != null) {
+            newChildren(i) = oldC
+          }
+          i += 1
+        }
+        if (newChildren != null) cur = node.withNewChildren(newChildren)
+      }
+      cur match {
+        case cpuShuffle: ShuffleExchangeExec =>
+          cpuShuffle.child match {
+            case sqse: ShuffleQueryStageExec =>
+              GpuTransitionOverrides.getNonQueryStagePlan(sqse) match {
+                case gpuShuffle: GpuShuffleExchangeExecBase =>
+                  val converted = GpuOverrides.convertPartToGpuIfPossible(
+                    cpuShuffle.outputPartitioning, conf)
+                  if (converted == gpuShuffle.outputPartitioning) sqse else cpuShuffle
+                case _ => cpuShuffle
+              }
+            case _ => cpuShuffle
+          }
+        case bqse: BroadcastQueryStageExec if doReuseFixup =>
+          bqse.plan match {
+            case ReusedExchangeExec(output, b: BroadcastExchangeExec) =>
+              val cpuCanonical = b.canonicalized.asInstanceOf[BroadcastExchangeExec]
+              ExchangeMappingCache.findGpuExchangeReplacement(cpuCanonical) match {
+                case Some(g) =>
+                  SparkShimImpl.newBroadcastQueryStageExec(bqse, ReusedExchangeExec(output, g))
+                case None => bqse
+              }
+            case _ => bqse
+          }
+        case sqse: ShuffleQueryStageExec =>
+          sqse.plan match {
+            case ReusedExchangeExec(output, gsee: GpuShuffleExchangeExecBase)
+                if !outputTypesMatch(output, gsee.output) =>
+              val out = sqse.plan.output
+              val gOut = gsee.output
+              val len = out.length
+              val newOutput = new Array[Attribute](len)
+              var i = 0
+              while (i < len) {
+                val c = out(i)
+                val g = gOut(i)
+                assert(c.isInstanceOf[AttributeReference] && g.isInstanceOf[AttributeReference],
+                  s"Expected AttributeReference but found $c and $g")
+                newOutput(i) = AttributeReference(
+                  c.name, g.dataType, c.nullable, c.metadata)(c.exprId, c.qualifier)
+                i += 1
+              }
+              AQEUtils.newReuseInstance(sqse, newOutput)
+            case _ => sqse
+          }
+        case other => other
+      }
+    }
+
+    transformBottomUp(plan)
   }
 
   /**
