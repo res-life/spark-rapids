@@ -1218,78 +1218,118 @@ object GpuOverrideUtil extends Logging {
     }
   }
 
-  def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean = {
-    val deltaLogScans = PlanUtils.findOperators(plan, {
+  private val deltaLogCacheWithCkpt =
+    java.util.Collections.synchronizedMap(
+      new java.util.WeakHashMap[AnyRef, java.lang.Boolean]())
+  private val deltaLogCacheNoCkpt =
+    java.util.Collections.synchronizedMap(
+      new java.util.WeakHashMap[AnyRef, java.lang.Boolean]())
+
+  private def isDeltaLogPath(name: String, detectDeltaCheckpoint: Boolean): Boolean = {
+    if (!name.contains("/_delta_log/")) {
+      false
+    } else if (name.endsWith(".json")) {
+      true
+    } else {
+      detectDeltaCheckpoint && name.endsWith(".parquet") &&
+        new Path(name).getName().contains("checkpoint")
+    }
+  }
+
+  private def hasSnapshotUdf(e: Expression): Boolean = {
+    e match {
+      case udf: ScalaUDF =>
+        val cls = udf.function.getClass
+        val name = Option(cls.getCanonicalName).getOrElse(cls.getName)
+        if (name.contains("tahoe.Snapshot")) {
+          logDebug(s"Found ScalaUDF with tahoe.Snapshot: $udf, function class name is: $name")
+          return true
+        }
+      case _ =>
+    }
+    val ch = e.children
+    if (ch.nonEmpty) {
+      val it = ch.iterator
+      while (it.hasNext) {
+        if (hasSnapshotUdf(it.next())) return true
+      }
+    }
+    false
+  }
+
+  private def scanDeltaPlan(
+      node: SparkPlan,
+      detectDeltaCheckpoint: Boolean,
+      aqeSupported: Boolean): Boolean = {
+    node match {
       case f: FileSourceScanExec if DeltaLakeUtils.isDatabricksDeltaLakeScan(f) =>
         logDebug(s"Fallback for FileSourceScanExec with _databricks_internal: $f")
-        true
+        return true
       case f: FileSourceScanExec =>
-        val checkDeltaFunc = (name: String) => if (detectDeltaCheckpoint) {
-          name.contains("/_delta_log/") && (name.endsWith(".json") ||
-            (name.endsWith(".parquet") && new Path(name).getName().contains("checkpoint")))
+        val cache = if (detectDeltaCheckpoint) deltaLogCacheWithCkpt else deltaLogCacheNoCkpt
+        val locKey: AnyRef = f.relation.location
+        val cached = cache.get(locKey)
+        if (cached != null) {
+          if (cached.booleanValue()) return true
         } else {
-          name.contains("/_delta_log/") && name.endsWith(".json")
-        }
-
-        // example filename: "file:/tmp/delta-table/_delta_log/00000000000000000000.json"
-        val found = StaticPartitionShims.getStaticPartitions(f.relation).map { parts =>
-          parts.exists { part =>
-            SparkShimImpl.getPartitionFiles(part).exists(partFile =>
-              checkDeltaFunc(partFile.filePath.toString))
+          val found = StaticPartitionShims.getStaticPartitions(f.relation).map { parts =>
+            parts.exists { part =>
+              SparkShimImpl.getPartitionFiles(part).exists(pf =>
+                isDeltaLogPath(pf.filePath.toString, detectDeltaCheckpoint))
+            }
+          }.getOrElse {
+            f.relation.location.rootPaths.exists(p =>
+              isDeltaLogPath(p.toString, detectDeltaCheckpoint))
           }
-        }.getOrElse {
-          f.relation.location.rootPaths.exists { path =>
-            checkDeltaFunc(path.toString)
+          if (found) {
+            logDebug(s"Fallback for FileSourceScanExec delta log: $f")
           }
+          cache.put(locKey, java.lang.Boolean.valueOf(found))
+          if (found) return true
         }
-        if (found) {
-          logDebug(s"Fallback for FileSourceScanExec delta log: $f")
-        }
-        found
       case rdd: RDDScanExec =>
-        // example rdd name: "Delta Table State #1 - file:///tmp/delta-table/_delta_log" or
-        // "Scan ExistingRDD Delta Table Checkpoint with Stats #1 -
-        // file:///tmp/delta-table/_delta_log"
-        val found = rdd.inputRDD != null &&
-          rdd.inputRDD.name != null &&
-          (rdd.inputRDD.name.startsWith("Delta Table State")
-            || rdd.inputRDD.name.startsWith("Delta Table Checkpoint")) &&
-          rdd.inputRDD.name.endsWith("/_delta_log")
-        if (found) {
+        val n = if (rdd.inputRDD != null) rdd.inputRDD.name else null
+        if (n != null &&
+            (n.startsWith("Delta Table State") || n.startsWith("Delta Table Checkpoint")) &&
+            n.endsWith("/_delta_log")) {
           logDebug(s"Fallback for RDDScanExec delta log: $rdd")
+          return true
         }
-        found
-      case aqe: AdaptiveSparkPlanExec if
-        !AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf) =>
+      case aqe: AdaptiveSparkPlanExec if !aqeSupported =>
         logDebug(s"AdaptiveSparkPlanExec found on unsupported Spark Version: $aqe")
-        true
-      case project: ProjectExec if
-        !AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf) =>
-        val foundExprs = project.expressions.flatMap { e =>
-          PlanUtils.findExpressions(e, {
-            case udf: ScalaUDF =>
-              val functionClass = udf.function.getClass
-              val functionClassName = Option(functionClass.getCanonicalName)
-                .getOrElse(functionClass.getName)
-              val contains = functionClassName.contains("tahoe.Snapshot")
-              if (contains) {
-                logDebug(s"Found ScalaUDF with tahoe.Snapshot: $udf," +
-                  s" function class name is: $functionClassName")
-              }
-              contains
-            case _ => false
-          })
+        return true
+      case project: ProjectExec if !aqeSupported =>
+        val it = project.expressions.iterator
+        while (it.hasNext) {
+          if (hasSnapshotUdf(it.next())) {
+            logDebug(s"Project with Snapshot ScalaUDF: $project")
+            return true
+          }
         }
-        if (foundExprs.nonEmpty) {
-          logDebug(s"Project with Snapshot ScalaUDF: $project")
-        }
-        foundExprs.nonEmpty
       case mp: MapPartitionsExec if mp.func.toString.contains(".tahoe.Snapshot") =>
-        true
+        return true
       case _ =>
-        false
-    })
-    deltaLogScans.nonEmpty
+    }
+    val children = node.children
+    if (children.nonEmpty) {
+      val it = children.iterator
+      while (it.hasNext) {
+        if (scanDeltaPlan(it.next(), detectDeltaCheckpoint, aqeSupported)) return true
+      }
+    }
+    val subqs = node.subqueries
+    if (subqs.nonEmpty) {
+      val it = subqs.iterator
+      while (it.hasNext) {
+        if (scanDeltaPlan(it.next(), detectDeltaCheckpoint, aqeSupported)) return true
+      }
+    }
+    false
+  }
+
+  def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean = {
+    val aqeSupported = AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf)
+    scanDeltaPlan(plan, detectDeltaCheckpoint, aqeSupported)
   }
 
   def tryOverride(fn: SparkPlan => SparkPlan): SparkPlan => SparkPlan = { plan =>
