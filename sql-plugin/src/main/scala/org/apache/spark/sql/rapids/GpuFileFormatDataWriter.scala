@@ -992,7 +992,7 @@ case class GpuWriterBucketSpec(
  */
 class GpuWriteJobDescription(
     val uuid: String, // prevent collision between different (appending) write jobs
-    val serializableHadoopConf: SerializableConfiguration,
+    @transient private[this] val rawSerializableHadoopConf: SerializableConfiguration,
     val outputWriterFactory: ColumnarOutputWriterFactory,
     val allColumns: Seq[Attribute],
     val dataColumns: Seq[Attribute],
@@ -1006,7 +1006,22 @@ class GpuWriteJobDescription(
     val concurrentWriterPartitionFlushSize: Long)
   extends Serializable {
 
-  lazy val fileIO: HadoopFileIO = new HadoopFileIO(serializableHadoopConf.value)
+  private[this] val broadcastedHadoopConf:
+      org.apache.spark.broadcast.Broadcast[SerializableConfiguration] = {
+    val scOpt = org.apache.spark.SparkContext.getActive
+    if (scOpt.isDefined && rawSerializableHadoopConf != null) {
+      GpuBroadcastHadoopConfCache.getOrCreate(scOpt.get, rawSerializableHadoopConf.value)
+    } else {
+      null
+    }
+  }
+  private[this] val fallbackHadoopConf: SerializableConfiguration =
+    if (broadcastedHadoopConf == null) rawSerializableHadoopConf else null
+
+  def serializableHadoopConf: SerializableConfiguration =
+    if (broadcastedHadoopConf != null) broadcastedHadoopConf.value else fallbackHadoopConf
+
+  @transient lazy val fileIO: HadoopFileIO = new HadoopFileIO(serializableHadoopConf.value)
 
   assert(AttributeSet(allColumns) == AttributeSet(partitionColumns ++ dataColumns),
     s"""

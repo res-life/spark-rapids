@@ -78,7 +78,8 @@ class GpuReadParquetFileFormat extends ParquetFileFormat with GpuReadFileFormatW
     : PartitionedFile => Iterator[InternalRow] = {
     val sqlConf = sparkSession.sessionState.conf
     val broadcastedHadoopConf =
-      sparkSession.sparkContext.broadcast(new SerializableConfiguration(hadoopConf))
+      org.apache.spark.sql.rapids.GpuBroadcastHadoopConfCache.getOrCreate(
+        sparkSession.sparkContext, hadoopConf)
     val factory = createPartitionReaderFactory(
       sqlConf,
       broadcastedHadoopConf,
