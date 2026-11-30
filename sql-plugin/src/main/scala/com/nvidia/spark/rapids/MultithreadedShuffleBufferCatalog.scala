@@ -702,9 +702,6 @@ class MultiSegmentFileRegion(
   // Buffer size for each transferTo call (64KB chunks)
   private val CHUNK_SIZE = 64 * 1024
 
-  // Reusable buffer for reading data (avoids allocation per transferTo call)
-  private val readBuffer = new Array[Byte](CHUNK_SIZE)
-
   // Track current position within the logical data stream
   private var currentSegmentIndex: Int = 0
   private var bytesTransferredInCurrentSegment: Long = 0
@@ -747,26 +744,15 @@ class MultiSegmentFileRegion(
         currentSegmentIndex += 1
         bytesTransferredInCurrentSegment = 0
       } else {
-        // Read from current segment using readAt
-        val toRead = math.min(remainingInSegment, CHUNK_SIZE).toInt
+        val toTransfer = math.min(remainingInSegment, CHUNK_SIZE)
         val handlePosition = segment.offset + bytesTransferredInCurrentSegment
-        val bytesRead = segment.handle.readAt(handlePosition, readBuffer, 0, toRead)
-
-        if (bytesRead > 0) {
-          // Write once and let Netty retry this FileRegion when the channel is not writable.
-          val writeBuffer = ByteBuffer.wrap(readBuffer, 0, bytesRead)
-          val written = target.write(writeBuffer)
-          if (written < 0) {
-            throw new IOException("Failed to write to target channel")
-          }
-
-          bytesTransferredInCurrentSegment += written
-          totalTransferred += written
-          return written
-        } else if (bytesRead < 0) {
-          throw new IOException(
-            s"Unexpected EOF reading segment at position $handlePosition")
+        val written = segment.handle.transferTo(handlePosition, toTransfer, target)
+        if (written < 0) {
+          throw new IOException("Failed to write to target channel")
         }
+        bytesTransferredInCurrentSegment += written
+        totalTransferred += written
+        return written
       }
     }
 
