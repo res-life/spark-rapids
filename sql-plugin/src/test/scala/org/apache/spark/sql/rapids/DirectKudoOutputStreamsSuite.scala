@@ -29,6 +29,9 @@ import net.jpountz.lz4.LZ4BlockInputStream
 import org.apache.commons.io.IOUtils
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.SparkConf
+import org.apache.spark.io.{LZ4CompressionCodec, ZStdCompressionCodec}
+
 class DirectKudoOutputStreamsSuite extends AnyFunSuite {
 
   private def toBytes(buf: SegmentedHostOutputStream.OwnedBuffer): Array[Byte] = {
@@ -98,6 +101,26 @@ class DirectKudoOutputStreamsSuite extends AnyFunSuite {
     }
   }
 
+  test("SlabPool honors maxSlabSize cap") {
+    val maxCap = 128 * 1024
+    val payload = Array.tabulate[Byte](300 * 1024)(i => (i & 0xff).toByte)
+    withResource(new SegmentedHostOutputStream.SlabPool(maxCap)) { pool =>
+      val rec = withResource(new SegmentedHostOutputStream(pool)) { s =>
+        s.write(payload)
+        s.takeBuffer()
+      }
+      withResource(rec) { owned =>
+        val slices = owned.peekSlices()
+        var i = 0
+        while (i < slices.size()) {
+          assert(slices.get(i).hostBuffer().getLength <= maxCap)
+          i += 1
+        }
+        assert(toBytes(owned).sameElements(payload))
+      }
+    }
+  }
+
   test("DirectKudoOutputStreams.Uncompressed copies HostMemoryBuffer slices directly") {
     val payload = Array.tabulate[Byte](20000)(i => (i & 0xff).toByte)
     withResource(HostMemoryBuffer.allocate(payload.length, false)) { src =>
@@ -127,54 +150,116 @@ class DirectKudoOutputStreamsSuite extends AnyFunSuite {
     withResource(HostMemoryBuffer.allocate(payload.length, false)) { src =>
       src.setBytes(0, payload, 0, payload.length)
       withResource(new SegmentedHostOutputStream.SlabPool()) { pool =>
-        withResource(new SegmentedHostOutputStream(pool)) { target =>
-          withResource(new DirectKudoOutputStreams.Lz4(target, 32 * 1024)) { out =>
-            out.write(payload(0).toInt)
-            out.write(payload, 1, 500)
-            out.write(src, 501, 70000)
-            out.write(src, 70501, payload.length - 70501)
-          }
-          withResource(target.takeBuffer()) { owned =>
-            val compressed = toBytes(owned)
-            val decoded = withResource(
-                new LZ4BlockInputStream(new ByteArrayInputStream(compressed))) { in =>
-              IOUtils.toByteArray(in)
+        withResource(new DirectKudoOutputStreams.ScratchPool()) { scratchPool =>
+          withResource(new SegmentedHostOutputStream(pool)) { target =>
+            withResource(new DirectKudoOutputStreams.Lz4(target, 32 * 1024, scratchPool)) { out =>
+              out.write(payload(0).toInt)
+              out.write(payload, 1, 500)
+              out.write(src, 501, 70000)
+              out.write(src, 70501, payload.length - 70501)
             }
-            assert(decoded.sameElements(payload))
+            withResource(target.takeBuffer()) { owned =>
+              val compressed = toBytes(owned)
+              val decoded = withResource(
+                  new LZ4BlockInputStream(new ByteArrayInputStream(compressed))) { in =>
+                IOUtils.toByteArray(in)
+              }
+              assert(decoded.sameElements(payload))
+            }
           }
         }
       }
     }
   }
 
-  test("DirectKudoOutputStreams.Zstd output is compatible with ZstdInputStream") {
-    val rng = new Random(123)
-    val payload = new Array[Byte](80000)
-    for (i <- 0 until 50000) { payload(i) = (i % 11).toByte }
-    val tail = new Array[Byte](30000)
-    rng.nextBytes(tail)
-    System.arraycopy(tail, 0, payload, 50000, tail.length)
+  test("DirectKudoOutputStreams.Lz4 concatenated records and fallbackDst reuse decode with Spark") {
+    val rng = new Random(99)
+    val rec1 = new Array[Byte](40000)
+    rng.nextBytes(rec1)
+    val rec2 = Array.tabulate[Byte](50000)(i => (i % 13).toByte)
+    val codec = new LZ4CompressionCodec(new SparkConf(false))
 
-    withResource(HostMemoryBuffer.allocate(payload.length, false)) { src =>
-      src.setBytes(0, payload, 0, payload.length)
-      withResource(new SegmentedHostOutputStream.SlabPool()) { pool =>
-        withResource(new SegmentedHostOutputStream(pool)) { target =>
-          withResource(new DirectKudoOutputStreams.Zstd(target, 1)) { out =>
-            out.write(payload(0).toInt)
-            out.write(payload, 1, 120)
-            out.write(src, 121, 1024)
-            out.write(src, 1145, payload.length - 1145)
-          }
-          withResource(target.takeBuffer()) { owned =>
-            val compressed = toBytes(owned)
-            val decoded = withResource(
-                new ZstdInputStream(new ByteArrayInputStream(compressed))) { in =>
-              IOUtils.toByteArray(in)
+    val combined = new ByteArrayOutputStream()
+    withResource(new DirectKudoOutputStreams.ScratchPool()) { scratchPool =>
+      // Use small fixed segments (1 KiB) so every 32 KiB LZ4 block goes through fallbackDst.
+      for (payload <- Seq(rec1, rec2)) {
+        withResource(HostMemoryBuffer.allocate(payload.length, false)) { src =>
+          src.setBytes(0, payload, 0, payload.length)
+          withResource(new SegmentedHostOutputStream(1024)) { target =>
+            withResource(new DirectKudoOutputStreams.Lz4(target, 32 * 1024, scratchPool)) { out =>
+              out.write(src, 0, payload.length)
             }
-            assert(decoded.sameElements(payload))
+            withResource(target.takeBuffer()) { owned =>
+              owned.writeTo(combined)
+            }
           }
         }
       }
     }
+
+    val decoded = withResource(
+        codec.compressedInputStream(new ByteArrayInputStream(combined.toByteArray))) { in =>
+      IOUtils.toByteArray(in)
+    }
+    assert(decoded.sameElements(rec1 ++ rec2))
+  }
+
+  test("DirectKudoOutputStreams.Zstd output is compatible with ZstdInputStream and Spark codec") {
+    assume(DirectKudoOutputStreams.isZstdDirectSupported(),
+      "Direct Zstd streaming requires zstd-jni 1.5.5+ with EndDirective")
+
+    val rng = new Random(123)
+    val payload1 = new Array[Byte](80000)
+    for (i <- 0 until 50000) { payload1(i) = (i % 11).toByte }
+    val tail = new Array[Byte](30000)
+    rng.nextBytes(tail)
+    System.arraycopy(tail, 0, payload1, 50000, tail.length)
+    val payload2 = Array.tabulate[Byte](32000)(i => ((i * 7) & 0xff).toByte)
+
+    val combined = new ByteArrayOutputStream()
+    withResource(new SegmentedHostOutputStream.SlabPool()) { pool =>
+      withResource(new DirectKudoOutputStreams.ScratchPool()) { scratchPool =>
+        // First record exercises single-byte, byte[], small HMB (<4 KiB), and direct HMB paths.
+        withResource(HostMemoryBuffer.allocate(payload1.length, false)) { src =>
+          src.setBytes(0, payload1, 0, payload1.length)
+          withResource(new SegmentedHostOutputStream(pool)) { target =>
+            withResource(new DirectKudoOutputStreams.Zstd(target, 1, scratchPool)) { out =>
+              out.write(payload1(0).toInt)
+              out.write(payload1, 1, 120)
+              out.write(src, 121, 1024)
+              out.write(src, 1145, payload1.length - 1145)
+            }
+            withResource(target.takeBuffer()) { owned =>
+              val compressed = toBytes(owned)
+              val decoded = withResource(
+                  new ZstdInputStream(new ByteArrayInputStream(compressed))) { in =>
+                IOUtils.toByteArray(in)
+              }
+              assert(decoded.sameElements(payload1))
+              combined.write(compressed)
+            }
+          }
+        }
+        // Second record reuses the pooled ZstdCompressCtx and tests concatenated Zstd frames.
+        withResource(HostMemoryBuffer.allocate(payload2.length, false)) { src =>
+          src.setBytes(0, payload2, 0, payload2.length)
+          withResource(new SegmentedHostOutputStream(pool)) { target =>
+            withResource(new DirectKudoOutputStreams.Zstd(target, 1, scratchPool)) { out =>
+              out.write(src, 0, payload2.length)
+            }
+            withResource(target.takeBuffer()) { owned =>
+              owned.writeTo(combined)
+            }
+          }
+        }
+      }
+    }
+
+    val codec = new ZStdCompressionCodec(new SparkConf(false))
+    val decodedAll = withResource(
+        codec.compressedInputStream(new ByteArrayInputStream(combined.toByteArray))) { in =>
+      IOUtils.toByteArray(in)
+    }
+    assert(decodedAll.sameElements(payload1 ++ payload2))
   }
 }

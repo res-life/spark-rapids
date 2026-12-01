@@ -296,6 +296,10 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
   private val numPartitions = partitioner.numPartitions
   private val serializer = dep.serializer.newInstance()
   private val fileBufferSize = sparkConf.get(config.SHUFFLE_FILE_BUFFER_SIZE).toInt * 1024
+  private val slabPoolMaxSize = {
+    val maxBuf = new RapidsConf(sparkConf).partialFileBufferMaxSize
+    math.min(maxBuf, 4L * 1024 * 1024).toInt
+  }
   private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
 
   private sealed trait DirectCodecMode
@@ -303,6 +307,15 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
   private case class DirectLz4(blockSize: Int) extends DirectCodecMode
   private case class DirectZstd(level: Int) extends DirectCodecMode
   private case object FallbackCodec extends DirectCodecMode
+
+  private def isSparkZstdCodec(wrapped: OutputStream): Boolean = {
+    val codecName = sparkConf.get(config.IO_COMPRESSION_CODEC).trim
+    val isBuiltInZstd = codecName.equalsIgnoreCase("zstd") ||
+      codecName == classOf[org.apache.spark.io.ZStdCompressionCodec].getName
+    isBuiltInZstd && (
+      wrapped.isInstanceOf[java.io.BufferedOutputStream] ||
+        wrapped.getClass.getName.startsWith("com.github.luben.zstd.ZstdOutputStream"))
+  }
 
   private val directCodecMode: DirectCodecMode = {
     val sentinel = new OutputStream {
@@ -322,9 +335,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                 wrapped.isInstanceOf[net.jpountz.lz4.LZ4BlockOutputStream]) {
               DirectLz4(sparkConf.get(config.IO_COMPRESSION_LZ4_BLOCKSIZE).toInt)
             } else if (wrapped != null &&
+                DirectKudoOutputStreams.isZstdDirectSupported &&
                 sparkConf.get(config.SHUFFLE_COMPRESS) &&
-                sparkConf.get(config.IO_COMPRESSION_CODEC)
-                  .toLowerCase(java.util.Locale.ROOT).contains("zstd")) {
+                isSparkZstdCodec(wrapped)) {
               DirectZstd(sparkConf.get(config.IO_COMPRESSION_ZSTD_LEVEL))
             } else {
               FallbackCodec
@@ -344,6 +357,13 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       case _: Throwable => FallbackCodec
     }
   }
+  private[rapids] def directCodecModeName: String = directCodecMode match {
+    case DirectUncompressed => "DirectUncompressed"
+    case DirectLz4(_) => "DirectLz4"
+    case DirectZstd(_) => "DirectZstd"
+    case FallbackCodec => "FallbackCodec"
+  }
+
   private val limiterWaitTimeMetric =
     handle.metrics.get(METRIC_THREADED_WRITER_LIMITER_WAIT_TIME)
   private val serializationWaitTimeMetric =
@@ -419,7 +439,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       writer: ShuffleMapOutputWriter,
       partitionRecords: ConcurrentHashMap[Int,
         ConcurrentLinkedQueue[Future[CompressedRecord]]],
-      maxPartitionIdQueued: AtomicInteger) {
+      maxPartitionIdQueued: AtomicInteger,
+      slabPool: SegmentedHostOutputStream.SlabPool) {
     val completionFuture = new CompletableFuture[Void]()
 
     private val scheduled = new AtomicBoolean(false)
@@ -434,6 +455,14 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     private case class ReadyRecord(
         queue: ConcurrentLinkedQueue[Future[CompressedRecord]]) extends WorkState
     private case object FinishedPartition extends WorkState
+
+    private def closeSlabPoolQuietly(): Unit = {
+      try {
+        slabPool.close()
+      } catch {
+        case _: Throwable =>
+      }
+    }
 
     def schedule(): Unit = {
       if (!completionFuture.isDone && scheduled.compareAndSet(false, true)) {
@@ -461,6 +490,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       synchronized {
         closeOutputStreamQuietly()
       }
+      closeSlabPoolQuietly()
     }
 
     private def runStep(): Unit = synchronized {
@@ -469,6 +499,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         while (keepDraining && !completionFuture.isDone) {
           currentWorkState match {
             case Complete =>
+              // Release idle slabs before registering/unprotecting the partial handle so
+              // subsequent pressure spills can immediately reclaim the underlying native slabs.
+              closeSlabPoolQuietly()
               writer match {
                 case rapids: RapidsLocalDiskShuffleMapOutputWriter => rapids.finishWritePhase()
                 case _ =>
@@ -580,6 +613,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
     private def fail(t: Throwable): Unit = {
       closeOutputStreamQuietly()
+      closeSlabPoolQuietly()
       completionFuture.completeExceptionally(t)
       // Signal the limiter so any producer blocked in acquireOrBlock wakes up and
       // throws, allowing the write loop to exit and cleanupBatch to release all quotas.
@@ -700,14 +734,16 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     //     (currentPartition < maxPartitionIdQueued means all data for currentPartition
     //     has been queued)
     val maxPartitionIdQueued = new AtomicInteger(-1)
-    val merger = new BatchMerger(writer, partitionRecords, maxPartitionIdQueued)
+    val slabPool = new SegmentedHostOutputStream.SlabPool(slabPoolMaxSize)
+    val merger = new BatchMerger(writer, partitionRecords, maxPartitionIdQueued, slabPool)
 
     val batch = BatchState(
       batchId,
       writer,
       partitionRecords,
       maxPartitionIdQueued,
-      merger)
+      merger,
+      slabPool)
     beforeRegisterActiveBatch(batchId)
     val alreadyAborted = activeBatchesLock.synchronized {
       if (aborted) {
@@ -760,14 +796,16 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
    * Data flow for each record:
    * 1. ColumnarBatch (already copied to host memory, may be split from GPU batches based on
    *    spark.rapids.shuffle.partitioning.maxCpuBatchSize) -> Main thread acquires limiter quota
-   * 2. Writer thread: serialize + compress -> OpenByteArrayOutputStream (JVM heap)
-   * 3. Writer thread: release excess quota (recordSize - compressedSize)
-   * 4. Merger step: heap buffer -> ShuffleMapOutputWriter (via SpillablePartialFileHandle)
-   *    - If MEMORY_WITH_SPILL mode: data may stay in host memory until spill/commit
-   *    - If FILE_ONLY mode or spilled: data goes to disk
-   * 5. Merger step: release remaining quota after writing to output stream
+   * 2. Writer thread: serialize + compress -> SegmentedHostOutputStream (pooled native host slabs,
+   *    falling back to heap slices under memory pressure) -> OwnedBuffer
+   * 3. Writer thread: resize limiter reservation to owned buffer capacity
+   * 4. Merger step: transfer OwnedBuffer ownership -> ShuffleMapOutputWriter
+   *    (via SpillablePartialFileHandle / OwnedRecordBuffer)
+   *    - If MEMORY_WITH_SPILL mode: native slices stay in host memory until spill/commit
+   *    - If FILE_ONLY mode or spilled: slices are gathered directly to disk via FileChannel
+   * 5. Merger step: release remaining quota after handing off the record
    * 6. (Multi-batch only) Main thread: mergePartialFiles() combines all batch outputs into
-   *    final shuffle file, reading from each SpillablePartialFileHandle sequentially
+   *    final shuffle file via zero-copy TransferSink / FileChannel transferTo
    *
    * Threading model (same for both scenarios):
    * - Main thread: Processes all records without blocking, queues compression tasks
@@ -801,9 +839,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     var currentBatchId: Int = 0
     var previousMaxPartition: Int = -1
     var isMultiBatch: Boolean = false
+    val scratchPool = new DirectKudoOutputStreams.ScratchPool()
 
     // Create initial batch state
-    var currentBatch = createBatchState(currentBatchId, mapOutputWriter)
+    var currentBatch = closeOnExcept(scratchPool) { _ =>
+      createBatchState(currentBatchId, mapOutputWriter)
+    }
 
     try {
       var inputFetchStart = System.nanoTime()
@@ -892,9 +933,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                     case DirectUncompressed =>
                       new DirectKudoOutputStreams.Uncompressed(buffer)
                     case DirectLz4(blockSize) =>
-                      new DirectKudoOutputStreams.Lz4(buffer, blockSize)
+                      new DirectKudoOutputStreams.Lz4(buffer, blockSize, scratchPool)
                     case DirectZstd(level) =>
-                      new DirectKudoOutputStreams.Zstd(buffer, level)
+                      new DirectKudoOutputStreams.Zstd(buffer, level, scratchPool)
                     case FallbackCodec =>
                       blockManager.serializerManager.wrapStream(
                         ShuffleBlockId(shuffleId, mapId, reducePartitionId),
@@ -1072,6 +1113,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       if (currentBatch != null && !batchStates.contains(currentBatch)) {
         cleanupBatch(currentBatch)
       }
+
+      scratchPool.close()
     }
 
     // Track whether handles have been transferred to catalog or merged

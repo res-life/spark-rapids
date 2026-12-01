@@ -15,7 +15,7 @@
  */
 package com.nvidia.spark.rapids.spill
 
-import java.io.{FileOutputStream, IOException}
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.{GatheringByteChannel, WritableByteChannel}
 import java.util.{ArrayList, IdentityHashMap}
@@ -30,6 +30,12 @@ private[spill] sealed trait PartialFileBuffer extends AutoCloseable {
   def setBytes(offset: Long, bytes: Array[Byte], start: Int, length: Int): Unit
   def getBytes(bytes: Array[Byte], start: Int, offset: Long, length: Int): Unit
   def writeTo(out: FileOutputStream, length: Long): Unit
+  /**
+   * Perform a single non-blocking write attempt to `target` for up to `length` bytes starting at
+   * `offset`. Callers targeting blocking channels (e.g. FileChannel) should loop while remaining
+   * bytes exist; non-blocking channels (e.g. Netty SocketChannel) rely on returning 0 when not
+   * writable.
+   */
   def transferTo(offset: Long, length: Long, target: WritableByteChannel): Long
 }
 
@@ -52,17 +58,7 @@ private[spill] final class ContiguousPartialFileBuffer(val buffer: HostMemoryBuf
     if (length <= 0) return 0L
     val toWrite = math.min(length, Int.MaxValue.toLong).toInt
     val bb = buffer.asByteBuffer(offset, toWrite)
-    if (target.isInstanceOf[GatheringByteChannel]) {
-      var total = 0L
-      while (bb.hasRemaining) {
-        val w = target.write(bb)
-        if (w < 0) throw new IOException("Target channel closed during write")
-        total += w
-      }
-      total
-    } else {
-      target.write(bb).toLong
-    }
+    target.write(bb).toLong
   }
   override def close(): Unit = buffer.close()
 }
@@ -103,11 +99,45 @@ private[spill] final class OwnedRecordBuffer extends PartialFileBuffer {
   }
 
   private def adoptOrDropSlabRef(buf: HostMemoryBuffer): Unit = {
-    if (ownedSlabs.put(buf, java.lang.Boolean.TRUE) == null) {
-      ownedSlabList.add(buf)
-      allocatedBytes += buf.getLength
-    } else {
+    if (ownedSlabs.containsKey(buf)) {
       buf.close()
+    } else {
+      try {
+        ownedSlabList.add(buf)
+        try {
+          ownedSlabs.put(buf, java.lang.Boolean.TRUE)
+        } catch {
+          case t: Throwable =>
+            ownedSlabList.remove(ownedSlabList.size() - 1)
+            throw t
+        }
+        allocatedBytes += buf.getLength
+      } catch {
+        case t: Throwable =>
+          try {
+            buf.close()
+          } catch {
+            case closeErr: Throwable => t.addSuppressed(closeErr)
+          }
+          throw t
+      }
+    }
+  }
+
+  def estimatedAddedCapacityForWrite(length: Int): Long = {
+    if (length <= 0) {
+      0L
+    } else if (sharedTail == null) {
+      math.max(DEFAULT_TAIL_SIZE, length).toLong
+    } else {
+      val avail = sharedTail.getLength - sharedTailPos
+      if (avail >= length) {
+        0L
+      } else {
+        val remaining = length - avail
+        val chunksNeeded = (remaining + DEFAULT_TAIL_SIZE - 1) / DEFAULT_TAIL_SIZE
+        chunksNeeded * DEFAULT_TAIL_SIZE.toLong
+      }
     }
   }
 
@@ -142,9 +172,11 @@ private[spill] final class OwnedRecordBuffer extends PartialFileBuffer {
         val s = slices.get(i)
         require(s.isNative, "OwnedRecordBuffer only adopts native host slices")
         val hmb = s.hostBuffer()
+        // Advance before handing refCount to adoptOrDropSlabRef so the catch block never
+        // double-closes an already adopted or dropped slice.
+        i += 1
         adoptOrDropSlabRef(hmb)
         appendChunk(hmb, s.offset, s.length)
-        i += 1
       }
     } catch {
       case t: Throwable =>
@@ -167,13 +199,7 @@ private[spill] final class OwnedRecordBuffer extends PartialFileBuffer {
     if (sharedTail == null || (sharedTail.getLength - sharedTailPos) < minBytes) {
       val allocSize = math.max(DEFAULT_TAIL_SIZE, minBytes)
       val buf = HostMemoryBuffer.allocate(allocSize, false)
-      try {
-        adoptOrDropSlabRef(buf)
-      } catch {
-        case t: Throwable =>
-          buf.close()
-          throw t
-      }
+      adoptOrDropSlabRef(buf)
       sharedTail = buf
       sharedTailPos = 0
     }
@@ -238,7 +264,25 @@ private[spill] final class OwnedRecordBuffer extends PartialFileBuffer {
 
   override def writeTo(out: FileOutputStream, length: Long): Unit = {
     require(length == size)
-    transferTo(0L, length, out.getChannel)
+    if (length == 0L) return
+    val channel = out.getChannel
+    val batch = new Array[ByteBuffer](MAX_GATHER_BUFFERS)
+    var used = 0
+    var index = 0
+    val numChunks = chunks.size()
+    while (index < numChunks) {
+      val chunk = chunks.get(index)
+      batch(used) = chunk.buffer.asByteBuffer(chunk.bufOffset, chunk.length)
+      used += 1
+      index += 1
+      if (used == batch.length) {
+        OwnedBuffer.writeBatch(channel, batch, used)
+        used = 0
+      }
+    }
+    if (used > 0) {
+      OwnedBuffer.writeBatch(channel, batch, used)
+    }
   }
 
   override def transferTo(offset: Long, length: Long, target: WritableByteChannel): Long = {
@@ -253,26 +297,19 @@ private[spill] final class OwnedRecordBuffer extends PartialFileBuffer {
       case gathering: GatheringByteChannel =>
         val batch = new Array[ByteBuffer](MAX_GATHER_BUFFERS)
         var used = 0
-        var totalWritten = 0L
-        while (remaining > 0) {
+        while (remaining > 0 && used < batch.length) {
           val chunk = chunks.get(index)
           val inChunk = (position - chunk.start).toInt
           val count = math.min(remaining, (chunk.length - inChunk).toLong).toInt
           batch(used) = chunk.buffer.asByteBuffer(chunk.bufOffset + inChunk, count)
           used += 1
-          totalWritten += count
           position += count
           remaining -= count
           index += 1
-          if (used == batch.length) {
-            OwnedBuffer.writeBatch(gathering, batch, used)
-            used = 0
-          }
         }
-        if (used > 0) {
-          OwnedBuffer.writeBatch(gathering, batch, used)
-        }
-        totalWritten
+        // Single gathering write attempt so non-blocking channels (e.g. Netty SocketChannel)
+        // return 0 immediately when not writable instead of spinning.
+        gathering.write(batch, 0, used)
       case _ =>
         val chunk = chunks.get(index)
         val inChunk = (position - chunk.start).toInt

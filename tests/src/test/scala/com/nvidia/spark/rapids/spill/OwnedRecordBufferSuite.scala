@@ -17,10 +17,11 @@ package com.nvidia.spark.rapids.spill
 
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
-import java.nio.channels.WritableByteChannel
+import java.nio.channels.{GatheringByteChannel, WritableByteChannel}
 import java.nio.file.Files
+import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 
-import com.nvidia.spark.rapids.{RapidsConf, SegmentedHostOutputStream}
+import com.nvidia.spark.rapids.{HostAlloc, RapidsConf, SegmentedHostOutputStream}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
@@ -75,27 +76,71 @@ class OwnedRecordBufferSuite extends AnyFunSuite with BeforeAndAfterEach {
         assert(handle.readAt(0, actual, 0, actual.length) == actual.length)
         assert(actual.sameElements(expected))
 
-        // Verify WritableByteChannel transferTo (non-gathering path used by Netty FileRegion)
-        val out = new ByteArrayOutputStream()
-        val channel = new WritableByteChannel {
+        // Verify out-of-range transferTo signals source EOF (-1)
+        val dummyOut = new ByteArrayOutputStream()
+        val nonGatherChannel = new WritableByteChannel {
           private var open = true
           override def write(src: ByteBuffer): Int = {
             val n = math.min(src.remaining(), 1024)
             val tmp = new Array[Byte](n)
             src.get(tmp)
-            out.write(tmp)
+            dummyOut.write(tmp)
             n
           }
           override def isOpen: Boolean = open
           override def close(): Unit = { open = false }
         }
+        assert(handle.transferTo(expected.length, 10, nonGatherChannel) == -1L)
+
+        // Verify non-gathering WritableByteChannel transferTo
         var pos = 0L
         while (pos < expected.length) {
-          val w = handle.transferTo(pos, expected.length - pos, channel)
+          val w = handle.transferTo(pos, expected.length - pos, nonGatherChannel)
           assert(w > 0)
           pos += w
         }
-        assert(out.toByteArray.sameElements(expected))
+        assert(dummyOut.toByteArray.sameElements(expected))
+
+        // Verify non-blocking GatheringByteChannel (like Netty SocketChannel) returns 0
+        // without spinning when the channel is not writable.
+        val gatherOut = new ByteArrayOutputStream()
+        var gatherCalls = 0
+        val nonBlockingGather = new GatheringByteChannel {
+          private var open = true
+          override def write(srcs: Array[ByteBuffer], offset: Int, length: Int): Long = {
+            gatherCalls += 1
+            if (gatherCalls == 1) {
+              return 0L
+            }
+            var written = 0
+            var i = offset
+            while (i < offset + length && written < 2048) {
+              val bb = srcs(i)
+              val take = math.min(bb.remaining(), 2048 - written)
+              if (take > 0) {
+                val tmp = new Array[Byte](take)
+                bb.get(tmp)
+                gatherOut.write(tmp)
+                written += take
+              }
+              i += 1
+            }
+            written.toLong
+          }
+          override def write(srcs: Array[ByteBuffer]): Long = write(srcs, 0, srcs.length)
+          override def write(src: ByteBuffer): Int = write(Array(src), 0, 1).toInt
+          override def isOpen: Boolean = open
+          override def close(): Unit = { open = false }
+        }
+        assert(handle.transferTo(0, expected.length, nonBlockingGather) == 0L)
+        assert(gatherCalls == 1)
+        pos = 0L
+        while (pos < expected.length) {
+          val w = handle.transferTo(pos, expected.length - pos, nonBlockingGather)
+          assert(w > 0)
+          pos += w
+        }
+        assert(gatherOut.toByteArray.sameElements(expected))
 
         // Verify writeFrom into a FILE_ONLY destination handle (zero-copy merge path)
         withResource(SpillablePartialFileHandle.createFileOnly(file2)) { dst =>
@@ -139,6 +184,146 @@ class OwnedRecordBufferSuite extends AnyFunSuite with BeforeAndAfterEach {
       val actual = new Array[Byte](expected.length)
       assert(handle.readAt(0, actual, 0, actual.length) == actual.length)
       assert(actual.sameElements(expected))
+    }
+    assert(!file.exists())
+  }
+
+  test("writeRecord spills when record falls back to heap segments under HostAlloc pressure") {
+    val file = Files.createTempFile("owned-heap-fallback", ".bin").toFile
+    val nativePart = Array.tabulate[Byte](512)(i => (i * 3).toByte)
+    val heapPart = Array.tabulate[Byte](512)(i => (i * 5 + 1).toByte)
+    val expected = nativePart ++ heapPart
+
+    try {
+      withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+          initialCapacity = 1024L,
+          maxBufferSize = 4L * 1024 * 1024,
+          memoryThreshold = 1.0,
+          spillFile = file,
+          retainRecords = true)) { handle =>
+        withResource(new SegmentedHostOutputStream(512)) { s =>
+          s.write(nativePart)
+          withResource(s.takeBuffer()) { owned =>
+            assert(!owned.hasHeapSegments)
+            handle.writeRecord(owned)
+          }
+        }
+        assert(!handle.isSpilled)
+
+        // Exhaust HostAlloc budget so SegmentedHostOutputStream falls back to a heap slice.
+        HostAlloc.initialize(0L)
+        withResource(new SegmentedHostOutputStream(512)) { s =>
+          s.write(heapPart)
+          withResource(s.takeBuffer()) { owned =>
+            assert(owned.hasHeapSegments)
+            handle.writeRecord(owned)
+          }
+        }
+        assert(handle.isSpilled)
+        handle.finishWrite()
+
+        val actual = new Array[Byte](expected.length)
+        assert(handle.readAt(0, actual, 0, actual.length) == actual.length)
+        assert(actual.sameElements(expected))
+      }
+    } finally {
+      HostAlloc.initialize(-1L)
+    }
+    assert(!file.exists())
+  }
+
+  test("raw write on retainRecords handle spills when exceeding maxBufferSize") {
+    val file = Files.createTempFile("owned-raw-write-limit", ".bin").toFile
+    val payload = Array.tabulate[Byte](80 * 1024)(i => (i & 0xff).toByte)
+    withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+        initialCapacity = 1024L,
+        maxBufferSize = 32 * 1024L,
+        memoryThreshold = 1.0,
+        spillFile = file,
+        retainRecords = true)) { handle =>
+      handle.write(payload, 0, payload.length)
+      assert(handle.isSpilled)
+      handle.finishWrite()
+      val actual = new Array[Byte](payload.length)
+      assert(handle.readAt(0, actual, 0, actual.length) == actual.length)
+      assert(actual.sameElements(payload))
+    }
+    assert(!file.exists())
+  }
+
+  test("writeRecord and writeFrom after close throw IllegalStateException") {
+    val file1 = Files.createTempFile("owned-closed-dst", ".bin").toFile
+    val file2 = Files.createTempFile("owned-closed-src", ".bin").toFile
+    val srcData = Array.tabulate[Byte](128)(_.toByte)
+
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 1024L,
+      maxBufferSize = 1024 * 1024L,
+      memoryThreshold = 1.0,
+      spillFile = file1,
+      retainRecords = true)
+    handle.close()
+
+    withResource(new SegmentedHostOutputStream(128)) { s =>
+      s.write(srcData)
+      withResource(s.takeBuffer()) { owned =>
+        assertThrows[IllegalStateException] {
+          handle.writeRecord(owned)
+        }
+      }
+    }
+
+    withResource(SpillablePartialFileHandle.createFileOnly(file2)) { src =>
+      src.write(srcData, 0, srcData.length)
+      src.finishWrite()
+      assertThrows[IllegalStateException] {
+        handle.writeFrom(src, 0, srcData.length)
+      }
+    }
+  }
+
+  test("concurrent pressure spill and spillForCommit always yield a complete committed file") {
+    val file = Files.createTempFile("owned-concurrent-commit", ".bin").toFile
+    val payload = Array.tabulate[Byte](2 * 1024 * 1024)(i => (i * 17).toByte)
+    val pool = Executors.newFixedThreadPool(2)
+    try {
+      withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+          initialCapacity = 1024L,
+          maxBufferSize = 8L * 1024 * 1024,
+          memoryThreshold = 1.0,
+          spillFile = file,
+          retainRecords = true)) { handle =>
+        withResource(new SegmentedHostOutputStream.SlabPool()) { slabs =>
+          withResource(new SegmentedHostOutputStream(slabs)) { s =>
+            s.write(payload)
+            withResource(s.takeBuffer())(handle.writeRecord)
+          }
+        }
+        handle.finishWrite()
+
+        val startGate = new CountDownLatch(1)
+        val pressureFuture = pool.submit(new Callable[Long] {
+          override def call(): Long = {
+            startGate.await(5, TimeUnit.SECONDS)
+            handle.spill()
+          }
+        })
+        val commitFuture = pool.submit(new Callable[Long] {
+          override def call(): Long = {
+            startGate.await(5, TimeUnit.SECONDS)
+            handle.spillForCommit()
+          }
+        })
+        startGate.countDown()
+        val pBytes = pressureFuture.get(10, TimeUnit.SECONDS)
+        val cBytes = commitFuture.get(10, TimeUnit.SECONDS)
+        assert((pBytes > 0L) ^ (cBytes > 0L),
+          s"Exactly one spill should perform IO: pressure=$pBytes, commit=$cBytes")
+        assert(handle.isSpilled)
+        assert(Files.readAllBytes(file.toPath).sameElements(payload))
+      }
+    } finally {
+      pool.shutdownNow()
     }
     assert(!file.exists())
   }

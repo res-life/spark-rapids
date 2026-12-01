@@ -30,8 +30,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import ai.rapids.cudf.DefaultHostMemoryAllocator;
 import ai.rapids.cudf.HostMemoryAllocator;
 import ai.rapids.cudf.HostMemoryBuffer;
-import com.github.luben.zstd.EndDirective;
-import com.github.luben.zstd.ZstdCompressCtx;
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle;
 import net.jpountz.lz4.LZ4Compressor;
 import net.jpountz.xxhash.XXHash32;
@@ -65,6 +63,8 @@ public final class SegmentedHostOutputStream extends OutputStream {
    * back-to-back with minimal tail waste and no tail-packing copies.
    */
   public static final class SlabPool implements AutoCloseable {
+    private static final int MIN_SLAB_SIZE = 64 * 1024;
+    private static final int DEFAULT_MAX_SLAB_SIZE = 4 * 1024 * 1024;
     private static final int MIN_REUSE_REMAINING = 1024;
 
     static final class ActiveSlab {
@@ -82,22 +82,32 @@ public final class SegmentedHostOutputStream extends OutputStream {
       }
     }
 
+    private final int maxSlabSize;
     private final ConcurrentLinkedQueue<ActiveSlab> idle = new ConcurrentLinkedQueue<>();
     private final AtomicLong allocatedBytes = new AtomicLong(0);
     private volatile boolean closed;
+
+    public SlabPool() {
+      this(DEFAULT_MAX_SLAB_SIZE);
+    }
+
+    public SlabPool(int maxSlabSize) {
+      this.maxSlabSize = Math.max(MIN_SLAB_SIZE, Math.min(maxSlabSize, DEFAULT_MAX_SLAB_SIZE));
+    }
 
     private int nextSlabSize(int minSize) {
       long prev = allocatedBytes.get();
       int target;
       if (prev < 256 * 1024L) {
-        target = 64 * 1024;
+        target = MIN_SLAB_SIZE;
       } else if (prev < 2 * 1024 * 1024L) {
         target = 256 * 1024;
       } else if (prev < 16 * 1024 * 1024L) {
         target = 1024 * 1024;
       } else {
-        target = 4 * 1024 * 1024;
+        target = DEFAULT_MAX_SLAB_SIZE;
       }
+      target = Math.min(target, maxSlabSize);
       int size = Math.max(target, minSize);
       allocatedBytes.addAndGet(size);
       return size;
@@ -447,8 +457,10 @@ public final class SegmentedHostOutputStream extends OutputStream {
       return;
     }
 
+    ByteBuffer fallback = fallbackDst.duplicate();
+    fallback.clear();
     int compLen = compressor.compress(
-        src, srcOff, srcLen, fallbackDst, LZ4_HEADER_LENGTH, maxCompLen);
+        src, srcOff, srcLen, fallback, LZ4_HEADER_LENGTH, maxCompLen);
     int outLen;
     int method;
     if (compLen >= srcLen) {
@@ -457,26 +469,36 @@ public final class SegmentedHostOutputStream extends OutputStream {
       ByteBuffer srcSlice = src.duplicate();
       srcSlice.position(srcOff);
       srcSlice.limit(srcOff + srcLen);
-      fallbackDst.position(LZ4_HEADER_LENGTH);
-      fallbackDst.limit(LZ4_HEADER_LENGTH + srcLen);
-      fallbackDst.put(srcSlice);
-      fallbackDst.clear();
+      fallback.position(LZ4_HEADER_LENGTH);
+      fallback.limit(LZ4_HEADER_LENGTH + srcLen);
+      fallback.put(srcSlice);
+      fallback.clear();
     } else {
       method = LZ4_METHOD_LZ4;
       outLen = compLen;
     }
-    writeLz4Header(fallbackDst, 0, method, compressionLevel, outLen, srcLen, checksum);
-    writeDirectBuffer(fallbackDst, 0, LZ4_HEADER_LENGTH + outLen);
+    writeLz4Header(fallback, 0, method, compressionLevel, outLen, srcLen, checksum);
+    writeDirectBuffer(fallback, 0, LZ4_HEADER_LENGTH + outLen);
   }
 
   void writeLz4Eof(int compressionLevel, ByteBuffer headerBuf) {
     requireOpen();
-    writeLz4Header(headerBuf, 0, LZ4_METHOD_RAW, compressionLevel, 0, 0, 0);
-    writeDirectBuffer(headerBuf, 0, LZ4_HEADER_LENGTH);
+    ByteBuffer header = headerBuf.duplicate();
+    header.clear();
+    writeLz4Header(header, 0, LZ4_METHOD_RAW, compressionLevel, 0, 0, 0);
+    writeDirectBuffer(header, 0, LZ4_HEADER_LENGTH);
   }
 
-  void writeZstdStream(
-      ZstdCompressCtx ctx, ByteBuffer src, EndDirective directive, ByteBuffer heapScratch) {
+  @FunctionalInterface
+  interface DirectCompressorStep {
+    boolean compress(ByteBuffer dst, ByteBuffer src);
+  }
+
+  void writeDirectCompressedStream(
+      ByteBuffer src,
+      boolean endOfStream,
+      ByteBuffer heapScratch,
+      DirectCompressorStep step) {
     requireOpen();
     boolean finished = false;
     while (!finished) {
@@ -484,26 +506,27 @@ public final class SegmentedHostOutputStream extends OutputStream {
       int avail = slab.capacity - slab.pos;
       if (slab.isNative()) {
         ByteBuffer dst = ((HostMemoryBuffer) slab.backing).asByteBuffer(slab.pos, avail);
-        finished = ctx.compressDirectByteBufferStream(dst, src, directive);
+        finished = step.compress(dst, src);
         int written = dst.position();
         slab.pos += written;
         count += written;
-        if (directive == EndDirective.CONTINUE && !src.hasRemaining()) {
+        if (!endOfStream && !src.hasRemaining()) {
           finished = true;
         }
       } else {
-        heapScratch.clear();
-        int cap = Math.min(avail, heapScratch.capacity());
-        heapScratch.limit(cap);
-        finished = ctx.compressDirectByteBufferStream(heapScratch, src, directive);
-        int written = heapScratch.position();
+        ByteBuffer scratch = heapScratch.duplicate();
+        scratch.clear();
+        int cap = Math.min(avail, scratch.capacity());
+        scratch.limit(cap);
+        finished = step.compress(scratch, src);
+        int written = scratch.position();
         if (written > 0) {
-          heapScratch.flip();
-          heapScratch.get((byte[]) slab.backing, slab.pos, written);
+          scratch.flip();
+          scratch.get((byte[]) slab.backing, slab.pos, written);
           slab.pos += written;
           count += written;
         }
-        if (directive == EndDirective.CONTINUE && !src.hasRemaining()) {
+        if (!endOfStream && !src.hasRemaining()) {
           finished = true;
         }
       }

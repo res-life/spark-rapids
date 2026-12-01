@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.spill
 
-import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException, OutputStream, RandomAccessFile}
+import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException, RandomAccessFile}
 import java.nio.ByteBuffer
 import java.nio.channels.{FileChannel, WritableByteChannel}
 
@@ -77,7 +77,7 @@ class SpillablePartialFileHandle private (
     bufferedOutputStreamFactory: FileOutputStream => BufferedOutputStream,
     capacityHintProvider: Option[(Long, Long) => Long],
     retainRecords: Boolean)
-  extends OutputStream with HostSpillableHandle[PartialFileBuffer] with Logging {
+  extends HostSpillableHandle[PartialFileBuffer] with Logging {
 
   // State management
   @volatile private var spilledToDisk: Boolean = false
@@ -277,7 +277,46 @@ class SpillablePartialFileHandle private (
         }
         writePosition += length
       case _ =>
-        withResource(record.takeBuffer())(_.writeTo(this))
+        withResource(record.takeBuffer()) { data =>
+          if (length > 0) {
+            writeOwnedBufferToContiguous(data)
+          }
+        }
+    }
+  }
+
+  private def writeOwnedBufferToContiguous(data: OwnedBuffer): Unit = {
+    val slices = data.peekSlices()
+    val numSlices = slices.size()
+    var i = 0
+    while (i < numSlices) {
+      val s = slices.get(i)
+      if (s.length > 0) {
+        if (s.isNative) {
+          prepareWrite(s.length) match {
+            case Some(contiguous: ContiguousPartialFileBuffer) =>
+              contiguous.buffer.copyFromHostBuffer(
+                writePosition, s.hostBuffer(), s.offset, s.length)
+              writePosition += s.length
+            case Some(other) =>
+              val tmp = new Array[Byte](s.length)
+              s.hostBuffer().getBytes(tmp, 0, s.offset, s.length)
+              other.setBytes(writePosition, tmp, 0, s.length)
+              writePosition += s.length
+            case None =>
+              bufferedOutputStream.get.flush()
+              val bb = s.hostBuffer().asByteBuffer(s.offset, s.length)
+              val ch = fileOutputStream.get.getChannel
+              while (bb.hasRemaining) {
+                ch.write(bb)
+              }
+              writePosition += s.length
+          }
+        } else {
+          writeBytesInternal(s.heapBytes(), s.offset, s.length)
+        }
+      }
+      i += 1
     }
   }
 
@@ -373,7 +412,15 @@ class SpillablePartialFileHandle private (
 
   // Writes are single-threaded until finishWrite. Expansion may switch the destination to disk.
   private def prepareWrite(length: Int): Option[PartialFileBuffer] = {
-    expandBufferIfNeeded(writePosition + length)
+    host match {
+      case Some(records: OwnedRecordBuffer) if length > 0 =>
+        val projected = records.capacity + records.estimatedAddedCapacityForWrite(length)
+        if (projected > maxBufferSize || !HostAlloc.isUsageBelowThreshold(memoryThreshold)) {
+          spillBufferToFileAndSwitch(records)
+        }
+      case _ =>
+        expandBufferIfNeeded(writePosition + length)
+    }
     if (shouldUseFile) ensureFileOutputStreamOpen()
     host
   }
@@ -383,10 +430,20 @@ class SpillablePartialFileHandle private (
    * Coordinates with close()/doClose() via `writeInProgress` so the backing buffer
    * cannot be freed mid-write without holding the handle monitor across HostAlloc calls.
    */
-  override def write(b: Int): Unit = withActiveWrite(writeByteInternal(b))
+  def write(b: Int): Unit = withActiveWrite(writeByteInternal(b))
 
   private def writeByteInternal(b: Int): Unit = {
     prepareWrite(1) match {
+      case Some(records: OwnedRecordBuffer) =>
+        try {
+          records.setByte(writePosition, b.toByte)
+        } catch {
+          case e: Exception =>
+            logDebug("Failed to allocate shared tail for byte write, spilling to disk", e)
+            spillBufferToFileAndSwitch(records)
+            ensureFileOutputStreamOpen()
+            bufferedOutputStream.get.write(b)
+        }
       case Some(buffer) => buffer.setByte(writePosition, b.toByte)
       case None => bufferedOutputStream.get.write(b)
     }
@@ -398,11 +455,21 @@ class SpillablePartialFileHandle private (
    * Coordinates with close()/doClose() via `writeInProgress` so the backing buffer
    * cannot be freed mid-write without holding the handle monitor across HostAlloc calls.
    */
-  override def write(bytes: Array[Byte], offset: Int, length: Int): Unit =
+  def write(bytes: Array[Byte], offset: Int, length: Int): Unit =
     withActiveWrite(writeBytesInternal(bytes, offset, length))
 
   private def writeBytesInternal(bytes: Array[Byte], offset: Int, length: Int): Unit = {
     prepareWrite(length) match {
+      case Some(records: OwnedRecordBuffer) =>
+        try {
+          records.setBytes(writePosition, bytes, offset, length)
+        } catch {
+          case e: Exception =>
+            logDebug("Failed to allocate shared tail for bytes write, spilling to disk", e)
+            spillBufferToFileAndSwitch(records)
+            ensureFileOutputStreamOpen()
+            bufferedOutputStream.get.write(bytes, offset, length)
+        }
       case Some(buffer) => buffer.setBytes(writePosition, bytes, offset, length)
       case None => bufferedOutputStream.get.write(bytes, offset, length)
     }
@@ -580,34 +647,55 @@ class SpillablePartialFileHandle private (
     }
   }
 
+  /**
+   * Transfer up to `length` bytes starting at `position` into `target` using a single write
+   * attempt (matching FileChannel.transferTo / Netty FileRegion semantics).
+   *
+   * @return number of bytes transferred (0 if a non-blocking target is not writable or
+   *         length <= 0), or -1 if `position` is out of range or past EOF of the backing file.
+   */
   def transferTo(position: Long, length: Long, target: WritableByteChannel): Long = {
     if (!writeFinished) {
       throw new IllegalStateException("Cannot read before write is finished")
     }
-    if (position < 0 || position >= totalBytesWritten || length <= 0) {
+    if (length <= 0) {
       return 0L
+    }
+    if (position < 0 || position >= totalBytesWritten) {
+      return -1L
     }
     val actualLength = math.min(length, totalBytesWritten - position)
 
     def transferFromFile(): Long = {
       ensureFileChannelOpen()
-      fileChannel.get.transferTo(position, actualLength, target)
+      val ch = fileChannel.get
+      if (position >= ch.size()) {
+        -1L
+      } else {
+        ch.transferTo(position, actualLength, target)
+      }
     }
 
     if (shouldUseFile || spilledToDisk) {
       return transferFromFile()
     }
 
-    synchronized {
+    val fellBackToFile = synchronized {
       if (spilledToDisk) {
-        return transferFromFile()
+        true
+      } else {
+        host match {
+          case Some(buffer) =>
+            return buffer.transferTo(position, actualLength, target)
+          case None =>
+            throw new IllegalStateException("Host buffer is null but spilledToDisk is false")
+        }
       }
-      host match {
-        case Some(buffer) =>
-          buffer.transferTo(position, actualLength, target)
-        case None =>
-          throw new IllegalStateException("Host buffer is null but spilledToDisk is false")
-      }
+    }
+    if (fellBackToFile) {
+      transferFromFile()
+    } else {
+      0L
     }
   }
 
@@ -656,7 +744,7 @@ class SpillablePartialFileHandle private (
 
   /**
    * Override spillable to add write phase protection and actual state checks.
-   * Since approxSizeInBytes is now a fixed val, we need to check actual state here.
+   * `approxSizeInBytes` stays stable once tracked; check write/spill state here.
    * No lock needed: protectedFromSpill is volatile.
    */
   override private[spill] def spillable: Boolean = {

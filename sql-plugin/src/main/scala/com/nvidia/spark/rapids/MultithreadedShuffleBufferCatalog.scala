@@ -682,8 +682,8 @@ class MultiSegmentInputStream(
 /**
  * A FileRegion implementation that streams data from multiple partition segments.
  *
- * This class enables network transfer of shuffle data by reading from segments
- * via readAt() and writing to the target channel. Data is read in chunks (64KB)
+ * This class enables network transfer of shuffle data by transferring directly from segments
+ * via transferTo() to the target channel. Data is transferred in chunks (64KB)
  * to limit memory usage during transfer.
  *
  * Spark's MessageWithHeader only accepts ByteBuf or FileRegion. By implementing
@@ -717,7 +717,7 @@ class MultiSegmentFileRegion(
   /**
    * Transfer data to the target channel in chunks.
    *
-   * This method reads data from segments using readAt() and writes to the channel.
+   * This method transfers data from segments using transferTo() to the channel.
    * Each call transfers up to CHUNK_SIZE bytes.
    *
    * @param target the channel to write data to
@@ -734,7 +734,7 @@ class MultiSegmentFileRegion(
       return 0 // All data transferred
     }
 
-    // Find the current segment and read data
+    // Find the current segment and transfer data
     while (currentSegmentIndex < segments.size) {
       val segment = segments(currentSegmentIndex)
       val remainingInSegment = segment.length - bytesTransferredInCurrentSegment
@@ -748,7 +748,8 @@ class MultiSegmentFileRegion(
         val handlePosition = segment.offset + bytesTransferredInCurrentSegment
         val written = segment.handle.transferTo(handlePosition, toTransfer, target)
         if (written < 0) {
-          throw new IOException("Failed to write to target channel")
+          throw new IOException(
+            s"Unexpected EOF or write error transferring segment at position $handlePosition")
         }
         bytesTransferredInCurrentSegment += written
         totalTransferred += written

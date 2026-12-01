@@ -133,7 +133,10 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   }
 
   /** Take ownership of serialized host segments for in-memory partial output. */
-  def setRecordBufferMode(): Unit = {
+  def setRecordBufferMode(): Unit = synchronized {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
     if (storageInitAttempted) {
       throw new IllegalStateException("Cannot change record storage after initialization")
     }

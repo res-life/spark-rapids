@@ -33,8 +33,8 @@ import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{MapOutputSegments, MultithreadedShuffleBufferCatalog, RapidsConf,
-  SlicedSerializedColumnVector}
+import com.nvidia.spark.rapids.{DirectKudoOutputStreams, MapOutputSegments,
+  MultithreadedShuffleBufferCatalog, RapidsConf, SlicedSerializedColumnVector}
 import com.nvidia.spark.rapids.spill.{SpillablePartialFileHandle, SpillFramework}
 import org.mockito.{Mock, MockitoAnnotations}
 import org.mockito.Answers.RETURNS_SMART_NULLS
@@ -1965,5 +1965,109 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       "abort() ran concurrently with an in-flight merger write")
     assert(abortCount.get() == 1, s"expected writer to be aborted once, got ${abortCount.get()}")
     assert(writer.getBytesInFlight == 0L)
+  }
+
+  test("directCodecMode selects DirectUncompressed, DirectLz4, DirectZstd, and FallbackCodec") {
+    def checkCodec(
+        compress: Boolean,
+        codec: Option[String],
+        expectedMode: String,
+        verifyDecode: Boolean = true,
+        encrypt: Boolean = false): Unit = {
+      val testConf = conf.clone()
+        .set("spark.shuffle.compress", compress.toString)
+        .set("spark.io.encryption.enabled", encrypt.toString)
+      codec.foreach(c => testConf.set("spark.io.compression.codec", c))
+
+      val encKey = if (encrypt) Some(Array.fill[Byte](16)(1.toByte)) else None
+      val realSm = new SerializerManager(new TestColumnarBatchSerializer(), testConf, encKey)
+      val testBm = mock[BlockManager](RETURNS_SMART_NULLS)
+      when(testBm.shuffleServerId).thenReturn(BlockManagerId("0", "localhost", 12345))
+      when(testBm.serializerManager).thenReturn(realSm)
+
+      val testOutFile = new File(tempDir, s"codec-${UUID.randomUUID()}.data")
+      val testResolver = mock[IndexShuffleBlockResolver](RETURNS_SMART_NULLS)
+      when(testResolver.getDataFile(anyInt(), anyLong())).thenReturn(testOutFile)
+      when(testResolver.writeMetadataFileAndCommit(
+        anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]()))
+        .thenAnswer(invocation => {
+          val tmpFile = invocation.getArgument[File](4)
+          if (tmpFile != null && tmpFile.exists()) {
+            if (testOutFile.exists()) testOutFile.delete()
+            assert(tmpFile.renameTo(testOutFile))
+          }
+        })
+      val testComponents = new RapidsLocalDiskShuffleExecutorComponents(
+        testConf, testBm, testResolver)
+      val testMetrics = new ThreadSafeShuffleWriteMetricsReporter(
+        new ShuffleWriteMetrics())
+      val writer = new RapidsShuffleThreadedWriter[Int, ColumnarBatch](
+        testBm, shuffleHandle, 0L, testConf, testMetrics, 1024 * 1024, testComponents,
+        numWriterThreads)
+      assert(writer.directCodecModeName === expectedMode)
+
+      if (verifyDecode) {
+        // Encrypted streams prepend a per-stream IV and cannot be concatenated; keep multi-record
+        // concatenation for unencrypted codecs to verify concatenated frames per partition.
+        val (inputParts, expectedKeys) = if (encrypt) {
+          (Seq(0, 1, 2), Seq(0 -> Seq(0), 1 -> Seq(1), 2 -> Seq(2)))
+        } else {
+          (Seq(0, 0, 2, 1, 0), Seq(0 -> Seq(0, 0, 0), 1 -> Seq(1), 2 -> Seq(2)))
+        }
+        writer.write(createTestRecords(inputParts.iterator))
+        writer.stop(true)
+        val lengths = writer.getPartitionLengths
+        assert(lengths.sum === testOutFile.length())
+        assert(lengths(0) > 0 && lengths(1) > 0 && lengths(2) > 0)
+
+        val rawBytes = java.nio.file.Files.readAllBytes(testOutFile.toPath)
+        var offset = 0
+        for ((partId, wantKeys) <- expectedKeys) {
+          val partLen = lengths(partId).toInt
+          val partBytes = java.util.Arrays.copyOfRange(rawBytes, offset, offset + partLen)
+          offset += partLen
+          val decodedIn = realSm.wrapStream(
+            ShuffleBlockId(0, 0L, partId), new ByteArrayInputStream(partBytes))
+          val din = new DataInputStream(decodedIn)
+          val keys = ArrayBuffer[Int]()
+          try {
+            while (true) {
+              val k = try {
+                din.readInt()
+              } catch {
+                case _: EOFException => -1
+              }
+              if (k == -1) {
+                throw new EOFException()
+              }
+              keys += k
+              val numCols = din.readInt()
+              (0 until numCols).foreach { _ =>
+                val sz = din.readInt()
+                val skip = new Array[Byte](sz)
+                din.readFully(skip)
+              }
+            }
+          } catch {
+            case _: EOFException => // normal end of stream
+          } finally {
+            din.close()
+          }
+          assert(keys.toSeq === wantKeys, s"Decoded keys mismatch for $expectedMode part $partId")
+        }
+      }
+    }
+
+    checkCodec(compress = false, codec = None, expectedMode = "DirectUncompressed")
+    checkCodec(compress = true, codec = Some("lz4"), expectedMode = "DirectLz4")
+    val expectedZstdMode =
+      if (DirectKudoOutputStreams.isZstdDirectSupported) "DirectZstd" else "FallbackCodec"
+    checkCodec(compress = true, codec = Some("zstd"), expectedMode = expectedZstdMode)
+    checkCodec(compress = true, codec = Some("snappy"), expectedMode = "FallbackCodec")
+    checkCodec(compress = true, codec = Some("lz4"), expectedMode = "FallbackCodec",
+      encrypt = true)
+    // Custom codec class name containing "zstd" must not be misidentified as Spark Zstd.
+    checkCodec(compress = true, codec = Some("com.example.FakeZstdCodec"),
+      expectedMode = "FallbackCodec", verifyDecode = false)
   }
 }
