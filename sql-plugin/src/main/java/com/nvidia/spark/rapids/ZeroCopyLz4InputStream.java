@@ -26,9 +26,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufInputStream;
 import net.jpountz.lz4.LZ4Exception;
 import net.jpountz.lz4.LZ4Factory;
-import net.jpountz.lz4.LZ4FastDecompressor;
+import net.jpountz.lz4.LZ4SafeDecompressor;
 import net.jpountz.xxhash.XXHash32;
 import net.jpountz.xxhash.XXHashFactory;
 import org.apache.spark.network.buffer.FileSegmentManagedBuffer;
@@ -47,8 +48,8 @@ import org.apache.spark.network.buffer.NettyManagedBuffer;
 public final class ZeroCopyLz4InputStream extends InputStream
     implements DirectKudoInputStreams.HostBufferReadable {
 
-  private static final LZ4FastDecompressor FAST_DECOMP =
-      LZ4Factory.fastestInstance().fastDecompressor();
+  private static final LZ4SafeDecompressor SAFE_DECOMP =
+      LZ4Factory.fastestInstance().safeDecompressor();
   private static final XXHash32 FAST_XXHASH32 =
       XXHashFactory.fastestInstance().hash32();
 
@@ -60,6 +61,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
 
   private static final int STAGE_POOL_MAX = 64;
   private static final int DEFAULT_STAGE_CAP = 64 * 1024;
+  private static final int STAGE_POOL_MAX_CAP = 256 * 1024;
   private static final ConcurrentLinkedQueue<ByteBuffer> STAGE_POOL = new ConcurrentLinkedQueue<>();
   private static final AtomicInteger STAGE_POOL_SIZE = new AtomicInteger(0);
 
@@ -69,14 +71,18 @@ public final class ZeroCopyLz4InputStream extends InputStream
       new ConcurrentLinkedQueue<>();
   private static final AtomicInteger FILE_BUF_POOL_SIZE = new AtomicInteger(0);
 
+  private static final int MAX_CACHED_COMP_SCRATCH = 256 * 1024;
   private static final ThreadLocal<ByteBuffer> COMP_SCRATCH = new ThreadLocal<>();
   private static final ThreadLocal<byte[]> HEAP_COPY_BUF =
       ThreadLocal.withInitial(() -> new byte[64 * 1024]);
 
   private static ByteBuffer getCompScratch(int needed) {
+    if (needed > MAX_CACHED_COMP_SCRATCH) {
+      return ByteBuffer.allocateDirect(needed);
+    }
     ByteBuffer bb = COMP_SCRATCH.get();
     if (bb == null || bb.capacity() < needed) {
-      int cap = Math.max(64 * 1024, Integer.highestOneBit(needed - 1) << 1);
+      int cap = Math.max(64 * 1024, Integer.highestOneBit(Math.max(1, needed) - 1) << 1);
       bb = ByteBuffer.allocateDirect(cap);
       COMP_SCRATCH.set(bb);
     }
@@ -84,19 +90,23 @@ public final class ZeroCopyLz4InputStream extends InputStream
   }
 
   private static ByteBuffer borrowStage(int needed) {
-    ByteBuffer bb;
-    while ((bb = STAGE_POOL.poll()) != null) {
-      STAGE_POOL_SIZE.decrementAndGet();
-      if (bb.capacity() >= needed) {
-        bb.clear();
-        return bb;
+    if (needed <= STAGE_POOL_MAX_CAP) {
+      ByteBuffer bb = STAGE_POOL.poll();
+      if (bb != null) {
+        STAGE_POOL_SIZE.decrementAndGet();
+        if (bb.capacity() >= needed) {
+          bb.clear();
+          return bb;
+        }
+        // Return undersized buffer so a single larger block does not drain the pool.
+        returnStage(bb);
       }
     }
     return ByteBuffer.allocateDirect(Math.max(DEFAULT_STAGE_CAP, needed));
   }
 
   private static void returnStage(ByteBuffer bb) {
-    if (bb != null && bb.capacity() <= 256 * 1024) {
+    if (bb != null && bb.capacity() <= STAGE_POOL_MAX_CAP) {
       if (STAGE_POOL_SIZE.incrementAndGet() <= STAGE_POOL_MAX) {
         STAGE_POOL.offer(bb);
       } else {
@@ -132,6 +142,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
   private ByteBuffer curSlice;
   private int curPos;
   private int curLimit;
+  private long slicesRemaining;
 
   // Lazily opened buffered local FileChannel source
   private final boolean isFileBacked;
@@ -145,6 +156,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
 
   // Fallback InputStream (heap buffers)
   private InputStream fallbackIn;
+  private long fallbackRemaining;
 
   // Decompressed stage for partial blocks / small reads
   private ByteBuffer stage;
@@ -172,7 +184,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
     } else if (buf instanceof NettyManagedBuffer) {
       this.isFileBacked = false;
       ByteBuf nb = (ByteBuf) buf.convertToNetty();
-      boolean accepted = false;
+      boolean keepNettyBuf = false;
       try {
         int nioCount = nb.nioBufferCount();
         if (nioCount == 1) {
@@ -180,7 +192,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
           if (bb.isDirect()) {
             this.nettyBuf = nb;
             initSlices(new ByteBuffer[]{bb});
-            accepted = true;
+            keepNettyBuf = true;
           }
         } else if (nioCount > 1) {
           ByteBuffer[] arr = nb.nioBuffers();
@@ -194,16 +206,21 @@ public final class ZeroCopyLz4InputStream extends InputStream
           if (allDirect) {
             this.nettyBuf = nb;
             initSlices(arr);
-            accepted = true;
+            keepNettyBuf = true;
           }
         }
+        if (!keepNettyBuf) {
+          // Read from the duplicated ByteBuf so the original NettyManagedBuffer's readerIndex
+          // stays intact if corruption diagnosis re-reads it from byte 0.
+          this.nettyBuf = nb;
+          this.fallbackRemaining = nb.readableBytes();
+          this.fallbackIn = new ByteBufInputStream(nb);
+          keepNettyBuf = true;
+        }
       } finally {
-        if (!accepted) {
+        if (!keepNettyBuf) {
           nb.release();
         }
-      }
-      if (!accepted) {
-        this.fallbackIn = buf.createInputStream();
       }
     } else {
       this.isFileBacked = false;
@@ -211,6 +228,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
       if (bb.isDirect()) {
         initSlices(new ByteBuffer[]{bb});
       } else {
+        this.fallbackRemaining = buf.size();
         this.fallbackIn = buf.createInputStream();
       }
     }
@@ -222,7 +240,22 @@ public final class ZeroCopyLz4InputStream extends InputStream
     this.curSlice = null;
     this.curPos = 0;
     this.curLimit = 0;
+    long total = 0L;
+    for (int i = 0; i < arr.length; i++) {
+      total += arr[i].remaining();
+    }
+    this.slicesRemaining = total;
     advanceSlice();
+  }
+
+  private long remainingSourceBytes() {
+    if (slices != null) {
+      return slicesRemaining;
+    } else if (isFileBacked) {
+      return (fileBufLimit - fileBufPos) + (fileEnd - filePos);
+    } else {
+      return fallbackRemaining;
+    }
   }
 
   private void advanceSlice() {
@@ -284,7 +317,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
       while (dst.hasRemaining() && filePos < fileEnd) {
         int n = fileChannel.read(dst, filePos);
         if (n < 0) {
-          break;
+          throw new EOFException("Stream ended prematurely");
         }
         filePos += n;
         fileBufLimit += n;
@@ -370,6 +403,9 @@ public final class ZeroCopyLz4InputStream extends InputStream
   }
 
   private boolean readNextBlockHeader() throws IOException {
+    if (eof) {
+      return false;
+    }
     while (true) {
       int status;
       if (slices != null) {
@@ -382,6 +418,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
         if (avail >= HEADER_LEN) {
           int p = curPos;
           curPos += HEADER_LEN;
+          slicesRemaining -= HEADER_LEN;
           status = parseHeaderFromDirect(curSlice, p);
         } else {
           // Header spans slice boundary
@@ -396,6 +433,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
               hdrBytes[copied + i] = curSlice.get(curPos + i);
             }
             curPos += take;
+            slicesRemaining -= take;
             copied += take;
           }
           status = parseHeaderFromBytes();
@@ -423,7 +461,10 @@ public final class ZeroCopyLz4InputStream extends InputStream
             }
             throw new EOFException("Stream ended prematurely");
           }
-          got += n;
+          if (n > 0) {
+            got += n;
+            fallbackRemaining = Math.max(0L, fallbackRemaining - n);
+          }
         }
         status = parseHeaderFromBytes();
       }
@@ -451,6 +492,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
         dstDup.limit(dPos + take);
         dstDup.put(srcDup);
         curPos += take;
+        slicesRemaining -= take;
         dPos += take;
         rem -= take;
       }
@@ -517,16 +559,23 @@ public final class ZeroCopyLz4InputStream extends InputStream
         if (n < 0) {
           throw new EOFException("Stream ended prematurely");
         }
-        ByteBuffer dstDup = dst.duplicate();
-        dstDup.position(dPos);
-        dstDup.put(tmp, 0, n);
-        dPos += n;
-        rem -= n;
+        if (n > 0) {
+          ByteBuffer dstDup = dst.duplicate();
+          dstDup.position(dPos);
+          dstDup.put(tmp, 0, n);
+          dPos += n;
+          rem -= n;
+          fallbackRemaining = Math.max(0L, fallbackRemaining - n);
+        }
       }
     }
   }
 
   private void decodeBlockDirect(ByteBuffer dst, int dstOffset) throws IOException {
+    int payloadBytes = (blkMethod == METHOD_RAW) ? blkOrigLen : blkCompLen;
+    if (remainingSourceBytes() < payloadBytes) {
+      throw new EOFException("Stream ended prematurely");
+    }
     if (blkMethod == METHOD_RAW) {
       readRawIntoDirect(dst, dstOffset, blkOrigLen);
     } else {
@@ -539,6 +588,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
           src = curSlice;
           srcOff = curPos;
           curPos += blkCompLen;
+          slicesRemaining -= blkCompLen;
         } else {
           ByteBuffer scratch = getCompScratch(blkCompLen);
           readRawIntoDirect(scratch, 0, blkCompLen);
@@ -560,8 +610,9 @@ public final class ZeroCopyLz4InputStream extends InputStream
         srcOff = 0;
       }
       try {
-        int consumed = FAST_DECOMP.decompress(src, srcOff, dst, dstOffset, blkOrigLen);
-        if (consumed != blkCompLen) {
+        int decompressed = SAFE_DECOMP.decompress(src, srcOff, blkCompLen, dst, dstOffset,
+            blkOrigLen);
+        if (decompressed != blkOrigLen) {
           throw new IOException("Stream is corrupted");
         }
       } catch (LZ4Exception e) {
@@ -575,14 +626,20 @@ public final class ZeroCopyLz4InputStream extends InputStream
     }
   }
 
+  private void ensureStageCapacity(int needed) {
+    if (stage == null || stage.capacity() < needed) {
+      ByteBuffer old = stage;
+      stage = null;
+      returnStage(old);
+      stage = borrowStage(needed);
+    }
+  }
+
   private boolean refillStage() throws IOException {
     if (eof || !readNextBlockHeader()) {
       return false;
     }
-    if (stage == null || stage.capacity() < blkOrigLen) {
-      returnStage(stage);
-      stage = borrowStage(blkOrigLen);
-    }
+    ensureStageCapacity(blkOrigLen);
     decodeBlockDirect(stage, 0);
     stagePos = 0;
     stageLimit = blkOrigLen;
@@ -594,6 +651,14 @@ public final class ZeroCopyLz4InputStream extends InputStream
       throws IOException {
     if (closed) {
       throw new IOException("Stream is closed");
+    }
+    if (dst == null) {
+      throw new NullPointerException("dst is null");
+    }
+    if (dstOffset < 0 || len < 0 || dstOffset + len > dst.getLength()) {
+      throw new IndexOutOfBoundsException(
+          "Invalid destination range: dstOffset=" + dstOffset + ", len=" + len +
+          ", dstLength=" + dst.getLength());
     }
     if (len == 0) {
       return;
@@ -624,10 +689,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
         outPos += blkOrigLen;
         remaining -= blkOrigLen;
       } else {
-        if (stage == null || stage.capacity() < blkOrigLen) {
-          returnStage(stage);
-          stage = borrowStage(blkOrigLen);
-        }
+        ensureStageCapacity(blkOrigLen);
         decodeBlockDirect(stage, 0);
         ByteBuffer srcDup = stage.duplicate();
         srcDup.position(0);
@@ -640,6 +702,14 @@ public final class ZeroCopyLz4InputStream extends InputStream
         remaining = 0;
       }
     }
+  }
+
+  @Override
+  public int available() {
+    if (closed) {
+      return 0;
+    }
+    return stageLimit - stagePos;
   }
 
   @Override
@@ -657,6 +727,12 @@ public final class ZeroCopyLz4InputStream extends InputStream
   public int read(byte[] b, int off, int len) throws IOException {
     if (closed) {
       throw new IOException("Stream is closed");
+    }
+    if (b == null) {
+      throw new NullPointerException();
+    }
+    if (off < 0 || len < 0 || len > b.length - off) {
+      throw new IndexOutOfBoundsException();
     }
     if (len == 0) {
       return 0;
@@ -678,26 +754,48 @@ public final class ZeroCopyLz4InputStream extends InputStream
     if (!closed) {
       closed = true;
       pendingFileSeg = null;
-      returnStage(stage);
+      ByteBuffer st = stage;
       stage = null;
-      returnFileBuf(fileBuf);
+      returnStage(st);
+      ByteBuffer fb = fileBuf;
       fileBuf = null;
+      returnFileBuf(fb);
       slices = null;
       curSlice = null;
-      if (nettyBuf != null) {
-        ByteBuf nb = nettyBuf;
-        nettyBuf = null;
-        nb.release();
+      slicesRemaining = 0L;
+      fallbackRemaining = 0L;
+      ByteBuf nb = nettyBuf;
+      nettyBuf = null;
+      FileChannel fc = fileChannel;
+      fileChannel = null;
+      InputStream in = fallbackIn;
+      fallbackIn = null;
+      IOException firstIo = null;
+      try {
+        if (in != null) {
+          in.close();
+        }
+      } catch (IOException e) {
+        firstIo = e;
+      } finally {
+        try {
+          if (fc != null) {
+            fc.close();
+          }
+        } catch (IOException e) {
+          if (firstIo == null) {
+            firstIo = e;
+          } else {
+            firstIo.addSuppressed(e);
+          }
+        } finally {
+          if (nb != null) {
+            nb.release();
+          }
+        }
       }
-      if (fileChannel != null) {
-        FileChannel fc = fileChannel;
-        fileChannel = null;
-        fc.close();
-      }
-      if (fallbackIn != null) {
-        InputStream in = fallbackIn;
-        fallbackIn = null;
-        in.close();
+      if (firstIo != null) {
+        throw firstIo;
       }
     }
   }

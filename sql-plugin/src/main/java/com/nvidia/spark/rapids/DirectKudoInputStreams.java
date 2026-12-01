@@ -19,6 +19,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 import org.apache.spark.network.buffer.FileSegmentManagedBuffer;
@@ -45,8 +47,11 @@ public final class DirectKudoInputStreams {
    */
   public static final class ReaderSlabPool implements AutoCloseable {
     public static final int MAX_SLICE_BYTES = 512 * 1024;
-    private static final int SLAB_BYTES = 2 * 1024 * 1024;
+    static final int SLAB_BYTES = 2 * 1024 * 1024;
     private static final int MIN_REUSE = 1024;
+    private static final int RETAIN_THRESHOLD = 64 * 1024;
+    static final int MAX_IDLE_SLABS = 16;
+    private static final int MAX_PROBE = 4;
 
     private static final class Slab {
       final HostMemoryBuffer buf;
@@ -60,33 +65,125 @@ public final class DirectKudoInputStreams {
     }
 
     private final ConcurrentLinkedQueue<Slab> idle = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger idleCount = new AtomicInteger(0);
+    private final IntFunction<HostMemoryBuffer> slabAllocator;
     private volatile boolean closed;
+
+    public ReaderSlabPool() {
+      this(size -> HostMemoryBuffer.allocate(size, false));
+    }
+
+    public ReaderSlabPool(IntFunction<HostMemoryBuffer> slabAllocator) {
+      if (slabAllocator == null) {
+        throw new NullPointerException("slabAllocator is null");
+      }
+      this.slabAllocator = slabAllocator;
+    }
+
+    private Slab pollSlab() {
+      Slab slab = idle.poll();
+      if (slab != null) {
+        idleCount.decrementAndGet();
+      }
+      return slab;
+    }
+
+    private void releaseSkipped(Slab[] skipped, int count, boolean forceClose) {
+      if (skipped == null) {
+        return;
+      }
+      for (int i = 0; i < count; i++) {
+        Slab s = skipped[i];
+        if (s != null) {
+          if (forceClose) {
+            closeQuietly(s.buf);
+          } else {
+            checkin(s);
+          }
+        }
+      }
+    }
+
+    private static void closeQuietly(HostMemoryBuffer buf) {
+      try {
+        buf.close();
+      } catch (Throwable ignored) {
+        // Best effort on pool teardown or fallback
+      }
+    }
 
     /** Allocate a slice of `len` bytes if small enough, or return null to use caller retry alloc. */
     public HostMemoryBuffer trySlice(int len) {
       if (closed || len <= 0 || len > MAX_SLICE_BYTES) {
         return null;
       }
-      Slab slab = idle.poll();
-      while (slab != null) {
-        if (slab.cap - slab.pos >= len) {
-          HostMemoryBuffer slice = slab.buf.slice(slab.pos, len);
+      Slab[] skipped = null;
+      int skippedCount = 0;
+      int probes = 0;
+      Slab slab;
+      while (probes < MAX_PROBE && (slab = pollSlab()) != null) {
+        probes++;
+        int rem = slab.cap - slab.pos;
+        if (rem >= len) {
+          HostMemoryBuffer slice;
+          try {
+            slice = slab.buf.slice(slab.pos, len);
+          } catch (Throwable t) {
+            checkin(slab);
+            releaseSkipped(skipped, skippedCount, false);
+            throw t;
+          }
           slab.pos += len;
           checkin(slab);
+          releaseSkipped(skipped, skippedCount, false);
           return slice;
         }
-        slab.buf.close();
-        slab = idle.poll();
+        if (rem >= RETAIN_THRESHOLD) {
+          if (skipped == null) {
+            skipped = new Slab[MAX_PROBE];
+          }
+          skipped[skippedCount++] = slab;
+        } else {
+          slab.buf.close();
+        }
       }
-      HostMemoryBuffer fresh = HostMemoryBuffer.allocate(SLAB_BYTES, false);
+
+      HostMemoryBuffer fresh;
       try {
-        HostMemoryBuffer slice = fresh.slice(0, len);
-        Slab s = new Slab(fresh, SLAB_BYTES);
+        fresh = slabAllocator.apply(SLAB_BYTES);
+      } catch (Throwable t) {
+        releaseSkipped(skipped, skippedCount, true);
+        drain();
+        throw t;
+      }
+      if (fresh == null) {
+        // Under host memory pressure, release idle slab refs so caller fallback can allocate/spill.
+        releaseSkipped(skipped, skippedCount, true);
+        drain();
+        return null;
+      }
+      releaseSkipped(skipped, skippedCount, false);
+      int cap = (int) Math.min(fresh.getLength(), Integer.MAX_VALUE);
+      if (cap < len) {
+        fresh.close();
+        return null;
+      }
+      HostMemoryBuffer slice = null;
+      boolean handedToPool = false;
+      try {
+        slice = fresh.slice(0, len);
+        Slab s = new Slab(fresh, cap);
         s.pos = len;
+        handedToPool = true;
         checkin(s);
         return slice;
       } catch (Throwable t) {
-        fresh.close();
+        if (slice != null) {
+          closeQuietly(slice);
+        }
+        if (!handedToPool) {
+          closeQuietly(fresh);
+        }
         throw t;
       }
     }
@@ -96,20 +193,21 @@ public final class DirectKudoInputStreams {
         slab.buf.close();
         return;
       }
-      idle.offer(slab);
-      if (closed) {
-        drain();
+      if (idleCount.incrementAndGet() <= MAX_IDLE_SLABS) {
+        idle.offer(slab);
+        if (closed) {
+          drain();
+        }
+      } else {
+        idleCount.decrementAndGet();
+        slab.buf.close();
       }
     }
 
     private void drain() {
       Slab s;
-      while ((s = idle.poll()) != null) {
-        try {
-          s.buf.close();
-        } catch (Throwable ignored) {
-          // Best effort on task teardown
-        }
+      while ((s = pollSlab()) != null) {
+        closeQuietly(s.buf);
       }
     }
 
@@ -126,6 +224,17 @@ public final class DirectKudoInputStreams {
 
   public static void copyFromStreamPooled(
       HostMemoryBuffer dst, long dstOffset, InputStream in, int length) throws IOException {
+    if (dst == null) {
+      throw new NullPointerException("dst is null");
+    }
+    if (in == null) {
+      throw new NullPointerException("in is null");
+    }
+    if (length < 0 || dstOffset < 0 || dstOffset + length > dst.getLength()) {
+      throw new IndexOutOfBoundsException(
+          "Invalid copy range: dstOffset=" + dstOffset + ", length=" + length +
+          ", dstLength=" + dst.getLength());
+    }
     byte[] buf = HEAP_COPY_BUF.get();
     long pos = dstOffset;
     int rem = length;
