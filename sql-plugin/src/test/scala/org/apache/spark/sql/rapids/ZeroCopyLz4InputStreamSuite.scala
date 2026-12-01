@@ -15,10 +15,12 @@
  */
 package org.apache.spark.sql.rapids
 
-import java.io.{ByteArrayOutputStream, IOException}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, EOFException, IOException}
 import java.nio.ByteBuffer
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 
+import scala.collection.mutable.ArrayBuffer
 import scala.util.Random
 
 import ai.rapids.cudf.HostMemoryBuffer
@@ -147,6 +149,8 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
 
   test("ReaderSlabPool slices small buffers from shared slabs and skips oversized requests") {
     withResource(new DirectKudoInputStreams.ReaderSlabPool()) { pool =>
+      assert(pool.trySlice(0) == null)
+      assert(pool.trySlice(-1) == null)
       val a = pool.trySlice(4096)
       val b = pool.trySlice(8192)
       assert(a != null && a.getLength == 4096)
@@ -155,5 +159,231 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
       a.close()
       b.close()
     }
+  }
+
+  test("ReaderSlabPool returns null after close and falls back cleanly on allocator failure") {
+    val allocCount = new AtomicInteger(0)
+    val pool = new DirectKudoInputStreams.ReaderSlabPool((size: Int) => {
+      if (allocCount.incrementAndGet() == 1) {
+        HostMemoryBuffer.allocate(size, false)
+      } else {
+        null
+      }
+    })
+    val slices = new ArrayBuffer[HostMemoryBuffer]()
+    try {
+      // First slab (2 MiB): carve three 512 KiB slices leaving 512 KiB, then one 400 KiB slice
+      // leaving 112 KiB (>= 64 KiB retain threshold).
+      slices += pool.trySlice(512 * 1024)
+      slices += pool.trySlice(512 * 1024)
+      slices += pool.trySlice(512 * 1024)
+      slices += pool.trySlice(400 * 1024)
+      assert(slices.forall(_ != null))
+      assert(allocCount.get() == 1)
+
+      // Requesting 200 KiB cannot fit in the 112 KiB slab, triggers allocator which returns null,
+      // draining idle slabs and returning null cleanly without throwing.
+      assert(pool.trySlice(200 * 1024) == null)
+      assert(allocCount.get() == 2)
+    } finally {
+      slices.foreach(s => if (s != null) s.close())
+      pool.close()
+    }
+    assert(pool.trySlice(1024) == null)
+  }
+
+  test("ReaderSlabPool retains usable smaller slabs when a larger slice misses") {
+    val allocCount = new AtomicInteger(0)
+    val slices = new ArrayBuffer[HostMemoryBuffer]()
+    withResource(new DirectKudoInputStreams.ReaderSlabPool((size: Int) => {
+      allocCount.incrementAndGet()
+      HostMemoryBuffer.allocate(size, false)
+    })) { pool =>
+      try {
+        // Fill first slab down to 128 KiB remaining (>= 64 KiB retain threshold).
+        slices += pool.trySlice(512 * 1024)
+        slices += pool.trySlice(512 * 1024)
+        slices += pool.trySlice(512 * 1024)
+        slices += pool.trySlice(384 * 1024)
+        assert(allocCount.get() == 1)
+
+        // Larger 256 KiB request allocates slab #2 but must keep slab #1 available.
+        slices += pool.trySlice(256 * 1024)
+        assert(allocCount.get() == 2)
+
+        // Subsequent 64 KiB request should fit into an existing slab without a 3rd allocation.
+        slices += pool.trySlice(64 * 1024)
+        assert(allocCount.get() == 2)
+      } finally {
+        slices.foreach(s => if (s != null) s.close())
+      }
+    }
+  }
+
+  test("read(byte[], off, len), available(), dstOffset > 0, and argument/close validation") {
+    val payload = Array.tabulate[Byte](100000)(i => ((i * 31) & 0xff).toByte)
+    val compressed = compressConcatenatedLz4(Seq(payload), blockSize = 16 * 1024)
+
+    val directBuf = Unpooled.directBuffer(compressed.length)
+    directBuf.writeBytes(compressed)
+    val managed = new NettyManagedBuffer(directBuf)
+    try {
+      val in = new ZeroCopyLz4InputStream(managed)
+      try {
+        val out = new Array[Byte](payload.length)
+        // Bulk byte-array read across partial block
+        var pos = 0
+        while (pos < 20000) {
+          val n = in.read(out, pos, math.min(1379, 20000 - pos))
+          assert(n > 0)
+          pos += n
+        }
+        assert(in.available() > 0)
+
+        // Read into non-zero dstOffset with sentinel guard bytes before and after
+        val rem = payload.length - pos
+        val prefix = 37
+        val suffix = 29
+        withResource(HostMemoryBuffer.allocate(prefix + rem + suffix, false)) { dst =>
+          dst.setMemory(0, prefix + rem + suffix, 0x5a.toByte)
+          in.readFullyIntoHostBuffer(dst, prefix.toLong, rem)
+          dst.getBytes(out, pos, prefix.toLong, rem)
+          val before = new Array[Byte](prefix)
+          val after = new Array[Byte](suffix)
+          dst.getBytes(before, 0, 0L, prefix)
+          dst.getBytes(after, 0, (prefix + rem).toLong, suffix)
+          assert(before.forall(_ == 0x5a.toByte))
+          assert(after.forall(_ == 0x5a.toByte))
+
+          intercept[IndexOutOfBoundsException] {
+            in.readFullyIntoHostBuffer(dst, -1L, 1)
+          }
+          intercept[IndexOutOfBoundsException] {
+            in.readFullyIntoHostBuffer(dst, dst.getLength, 1)
+          }
+        }
+        assert(out.sameElements(payload))
+        assert(in.read(new Array[Byte](8), 0, 0) == 0)
+        assert(in.read(new Array[Byte](8), 0, 8) == -1)
+        intercept[IndexOutOfBoundsException] {
+          in.read(new Array[Byte](4), 2, 4)
+        }
+      } finally {
+        in.close()
+      }
+      assert(in.available() == 0)
+      intercept[IOException](in.read())
+      intercept[IOException](in.read(new Array[Byte](4), 0, 4))
+      withResource(HostMemoryBuffer.allocate(16, false)) { dst =>
+        intercept[IOException](in.readFullyIntoHostBuffer(dst, 0L, 4))
+      }
+    } finally {
+      managed.release()
+    }
+    assert(directBuf.refCnt() == 0)
+
+    withResource(HostMemoryBuffer.allocate(16, false)) { dst =>
+      intercept[IndexOutOfBoundsException] {
+        DirectKudoInputStreams.copyFromStreamPooled(
+          dst, 12L, new ByteArrayInputStream(new Array[Byte](8)), 8)
+      }
+    }
+  }
+
+  test("rejects oversized compressed length and malformed LZ4 tokens without OOM or over-read") {
+    val payload = Array.tabulate[Byte](4096)(i => (i % 13).toByte)
+    val compressed = compressConcatenatedLz4(Seq(payload), blockSize = 4096)
+
+    // 1. Corrupt header claiming 1 GiB compressedLen on a tiny direct Netty buffer must fail
+    //    with EOFException immediately rather than allocating a 1 GiB scratch buffer.
+    val hugeLenBytes = compressed.clone()
+    val hugeLen = 1 << 30
+    hugeLenBytes(9) = (hugeLen & 0xff).toByte
+    hugeLenBytes(10) = ((hugeLen >>> 8) & 0xff).toByte
+    hugeLenBytes(11) = ((hugeLen >>> 16) & 0xff).toByte
+    hugeLenBytes(12) = ((hugeLen >>> 24) & 0xff).toByte
+    val hugeNetty = Unpooled.directBuffer(hugeLenBytes.length)
+    hugeNetty.writeBytes(hugeLenBytes)
+    val hugeManaged = new NettyManagedBuffer(hugeNetty)
+    try {
+      withResource(new ZeroCopyLz4InputStream(hugeManaged)) { in =>
+        intercept[EOFException] {
+          readIntoHostBuffer(in, payload.length)
+        }
+      }
+    } finally {
+      hugeManaged.release()
+    }
+    assert(hugeNetty.refCnt() == 0)
+
+    // 2. Malformed LZ4 sequence with 0xFF literal/match length extensions at end of direct buffer
+    //    must throw IOException via safe bounds-checked decompression instead of reading OOB.
+    val badToken = compressed.clone()
+    val hdrLen = 21
+    val compLen = (badToken(9) & 0xff) | ((badToken(10) & 0xff) << 8) |
+      ((badToken(11) & 0xff) << 16) | ((badToken(12) & 0xff) << 24)
+    assert(compLen > 4)
+    for (i <- hdrLen until (hdrLen + compLen)) {
+      badToken(i) = 0xff.toByte
+    }
+    val badBuf = Unpooled.directBuffer(badToken.length)
+    badBuf.writeBytes(badToken)
+    val badManaged = new NettyManagedBuffer(badBuf)
+    try {
+      withResource(new ZeroCopyLz4InputStream(badManaged)) { in =>
+        intercept[IOException] {
+          readIntoHostBuffer(in, payload.length)
+        }
+      }
+    } finally {
+      badManaged.release()
+    }
+    assert(badBuf.refCnt() == 0)
+  }
+
+  test("throws EOFException on truncated FileSegmentManagedBuffer") {
+    val payload = Array.tabulate[Byte](10000)(i => (i % 11).toByte)
+    val compressed = compressConcatenatedLz4(Seq(payload), blockSize = 4096)
+    val tmp = Files.createTempFile("zc-lz4-trunc", ".bin").toFile
+    try {
+      // Case 1: file ends cleanly on a block boundary before advertised segment length
+      Files.write(tmp.toPath, compressed)
+      val overAdvertised = new FileSegmentManagedBuffer(null, tmp, 0L, compressed.length + 64L)
+      withResource(new ZeroCopyLz4InputStream(overAdvertised)) { in =>
+        intercept[EOFException] {
+          readIntoHostBuffer(in, payload.length)
+        }
+      }
+
+      // Case 2: file is shorter than segment offset
+      val pastOffset = new FileSegmentManagedBuffer(null, tmp, compressed.length + 100L, 64L)
+      withResource(new ZeroCopyLz4InputStream(pastOffset)) { in =>
+        intercept[EOFException] {
+          in.read()
+        }
+      }
+    } finally {
+      tmp.delete()
+    }
+  }
+
+  test("heap NettyManagedBuffer fallback preserves original readerIndex and refCnt") {
+    val payload = Array.tabulate[Byte](8192)(i => (i % 23).toByte)
+    val compressed = compressConcatenatedLz4(Seq(payload))
+    val heapBuf = Unpooled.buffer(compressed.length)
+    heapBuf.writeBytes(compressed)
+    assert(!heapBuf.isDirect)
+    val managed = new NettyManagedBuffer(heapBuf)
+    try {
+      assert(heapBuf.readerIndex() == 0)
+      withResource(new ZeroCopyLz4InputStream(managed)) { in =>
+        assert(readIntoHostBuffer(in, payload.length).sameElements(payload))
+      }
+      // Original ByteBuf's readerIndex must remain at 0 so corruption diagnosis can re-read it.
+      assert(heapBuf.readerIndex() == 0)
+    } finally {
+      managed.release()
+    }
+    assert(heapBuf.refCnt() == 0)
   }
 }
