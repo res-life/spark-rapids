@@ -18,7 +18,8 @@ package org.apache.spark.sql.rapids
 
 import java.io.{IOException, OutputStream}
 import java.util.concurrent.{Callable, CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue,
-  ExecutionException, Executors, ExecutorService, Future, FutureTask, LinkedBlockingQueue, TimeUnit}
+  CountDownLatch, ExecutionException, Executors, ExecutorService, Future, FutureTask,
+  LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.JavaConverters._
@@ -1278,13 +1279,127 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     private final class BlockDoneItem extends ReadItem
     private val BlockDone: ReadItem = new BlockDoneItem
 
+    private final class BlockDecodeTask(
+        val initDeser: org.apache.spark.serializer.DeserializationStream,
+        val initIter: BaseSerializedTableIterator,
+        val inputStream: java.io.InputStream,
+        val preAcquiredSize: Long,
+        val forceFirstBatch: Boolean) extends Callable[Option[Unit]] {
+      val started = new AtomicBoolean(false)
+      val done = new CountDownLatch(1)
+      @volatile var future: Future[_] = _
+
+      override def call(): Option[Unit] = {
+        if (started.compareAndSet(false, true)) {
+          var deserStream = initDeser
+          var batchIter = initIter
+          var handedOffPending = false
+          var heldPreAcquired = preAcquiredSize
+          var heldForceFirst = forceFirstBatch
+          try {
+            if (deserStream == null) {
+              deserStream = serializerInstance match {
+                case poolAware: PoolAwareSerializerInstance =>
+                  poolAware.deserializeStreamWithPool(inputStream, readerSlabPool)
+                case _ =>
+                  serializerInstance.deserializeStream(inputStream)
+              }
+              batchIter = deserStream.asKeyValueIterator
+                .asInstanceOf[BaseSerializedTableIterator]
+            }
+            var keepGoing = true
+            while (keepGoing && !closed.get() && batchIter.hasNext) {
+              val nextSize = batchIter.peekNextBatchSize().getOrElse(0L)
+              val quotaForBatch = if (heldForceFirst) {
+                heldForceFirst = false
+                0L
+              } else if (heldPreAcquired > 0L) {
+                val q = heldPreAcquired
+                heldPreAcquired = 0L
+                q
+              } else {
+                limiterAcquireCount.foreach(_ += 1)
+                if (limiter.acquire(nextSize)) {
+                  nextSize
+                } else {
+                  limiterAcquireFailCount.foreach(_ += 1)
+                  // Do not block the shared readerPool thread; return block to task pending queue.
+                  if (!closed.get()) {
+                    queuedPendingBlocks.incrementAndGet()
+                    handedOffPending = true
+                    queued.offer(PendingBlock(deserStream, batchIter, inputStream, nextSize))
+                    if (closed.get()) {
+                      drainQueuedItemsOnly()
+                    }
+                  }
+                  keepGoing = false
+                  0L
+                }
+              }
+              if (keepGoing) {
+                var offered = false
+                try {
+                  val batch = batchIter.next()
+                  if (closed.get()) {
+                    batch match {
+                      case (_, cb: ColumnarBatch) => cb.close()
+                      case _ =>
+                    }
+                  } else {
+                    queued.offer(DataItem(batch, quotaForBatch))
+                    offered = true
+                    if (closed.get()) {
+                      drainQueuedItemsOnly()
+                    }
+                  }
+                } finally {
+                  if (!offered && quotaForBatch > 0L) {
+                    limiter.release(quotaForBatch)
+                  }
+                }
+              }
+            }
+          } catch {
+            case t: Throwable =>
+              if (!closed.get()) {
+                queued.offer(ErrorItem(t))
+              }
+          } finally {
+            if (heldPreAcquired > 0L) {
+              limiter.release(heldPreAcquired)
+            }
+            if (!handedOffPending) {
+              closeStreamQuietly(deserStream, inputStream)
+              openBlocks.decrementAndGet()
+            }
+            inFlightBlocks.decrementAndGet()
+            activeTasks.remove(this)
+            queued.offer(BlockDone)
+            done.countDown()
+          }
+        } else {
+          done.countDown()
+        }
+        None
+      }
+    }
+
     private val queued = new LinkedBlockingQueue[ReadItem]()
+    // Accessed exclusively on the task thread (advanceIfNeeded, drainPendingAndFetched,
+    // and onTaskCompletion).
     private val pendingBlocks = new java.util.ArrayDeque[PendingBlock]()
-    private val activeFutures = new ConcurrentLinkedQueue[Future[_]]()
+    private val activeTasks = ConcurrentHashMap.newKeySet[BlockDecodeTask]()
     private val inFlightBlocks = new AtomicInteger(0)
-    private val maxInFlightBlocks = math.max(numReaderThreads * 2, 64)
+    private val openBlocks = new AtomicInteger(0)
+    private val queuedPendingBlocks = new AtomicInteger(0)
+    private val maxInFlightBlocks = math.max(numReaderThreads * 2, 4)
     private val closed = new AtomicBoolean(false)
-    private val readerSlabPool = new DirectKudoInputStreams.ReaderSlabPool()
+    private val readerSlabPool: DirectKudoInputStreams.ReaderSlabPool =
+      if (numReaderThreads > 1) {
+        PoolAwareSerializerInstance.createReaderSlabPool()
+      } else {
+        null
+      }
     private val serializerInstance = serializer.newInstance()
     private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
     private var nextRecord: (Any, Any) = null
@@ -1345,7 +1460,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       }
     }
 
-    private def drainQueuedAndClose(): Unit = {
+    private def drainQueuedItemsOnly(): Unit = {
       var item = queued.poll()
       while (item != null) {
         item match {
@@ -1356,37 +1471,71 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
               case _: Throwable =>
             }
           case PendingBlock(deser, _, in, _) =>
+            queuedPendingBlocks.decrementAndGet()
+            openBlocks.decrementAndGet()
             closeStreamQuietly(deser, in)
           case _ =>
         }
         item = queued.poll()
       }
+    }
+
+    private def drainPendingBlocksOnTaskThread(): Unit = {
       while (!pendingBlocks.isEmpty) {
         val pb = pendingBlocks.poll()
+        openBlocks.decrementAndGet()
         closeStreamQuietly(pb.deserStream, pb.inputStream)
       }
     }
 
     onTaskCompletion(context) {
       closed.set(true)
-      val cancelled = new ArrayBuffer[(Future[_], Boolean)]()
-      var f = activeFutures.poll()
-      while (f != null) {
-        val didCancel = try {
-          f.cancel(true)
-        } catch {
-          case _: Exception => false
-        }
-        cancelled += ((f, didCancel))
-        f = activeFutures.poll()
-      }
-      cancelled.foreach { case (fut, didCancel) =>
-        if (!didCancel) {
+      val snapshot = activeTasks.asScala.toArray
+      val runningTasks = new ArrayBuffer[BlockDecodeTask]()
+      snapshot.foreach { task =>
+        val fut = task.future
+        if (fut != null) {
           try {
-            fut.get(50, TimeUnit.MILLISECONDS)
+            fut.cancel(true)
           } catch {
-            case _: Throwable =>
+            case _: Exception =>
           }
+        }
+        if (task.started.compareAndSet(false, true)) {
+          activeTasks.remove(task)
+          if (task.preAcquiredSize > 0L) {
+            limiter.release(task.preAcquiredSize)
+          }
+          closeStreamQuietly(task.initDeser, task.inputStream)
+          inFlightBlocks.decrementAndGet()
+          openBlocks.decrementAndGet()
+          task.done.countDown()
+        } else {
+          runningTasks += task
+        }
+      }
+      var wasInterrupted = Thread.interrupted()
+      val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      try {
+        runningTasks.foreach { task =>
+          var remainingNs = deadlineNs - System.nanoTime()
+          var finished = task.done.getCount == 0L
+          while (!finished && remainingNs > 0L) {
+            try {
+              finished = task.done.await(remainingNs, TimeUnit.NANOSECONDS)
+            } catch {
+              case _: InterruptedException =>
+                wasInterrupted = true
+                remainingNs = deadlineNs - System.nanoTime()
+            }
+          }
+          if (!finished) {
+            logWarning("Timed out waiting for shuffle reader worker task to stop on completion")
+          }
+        }
+      } finally {
+        if (wasInterrupted) {
+          Thread.currentThread().interrupt()
         }
       }
       if (nextRecord != null) {
@@ -1401,16 +1550,13 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         }
         nextRecord = null
       }
-      drainQueuedAndClose()
-      readerSlabPool.close()
+      drainQueuedItemsOnly()
+      drainPendingBlocksOnTaskThread()
+      if (readerSlabPool != null) {
+        readerSlabPool.close()
+      }
       if (fallbackIter != null) {
         fallbackIter.close()
-      }
-    }
-
-    private def pruneDoneFutures(): Unit = {
-      while (!activeFutures.isEmpty && activeFutures.peek().isDone) {
-        activeFutures.poll()
       }
     }
 
@@ -1418,107 +1564,39 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         initDeser: org.apache.spark.serializer.DeserializationStream,
         initIter: BaseSerializedTableIterator,
         inputStream: java.io.InputStream,
-        preAcquiredSize: Long): Unit = {
+        preAcquiredSize: Long,
+        forceFirstBatch: Boolean,
+        isNewBlock: Boolean): Unit = {
+      if (isNewBlock) {
+        openBlocks.incrementAndGet()
+      }
       inFlightBlocks.incrementAndGet()
+      val task = new BlockDecodeTask(
+        initDeser, initIter, inputStream, preAcquiredSize, forceFirstBatch)
+      activeTasks.add(task)
       try {
-        val fut = RapidsShuffleInternalManagerBase.queueReadTask(() => {
-          var deserStream = initDeser
-          var batchIter = initIter
-          var handedOffPending = false
-          var heldPreAcquired = preAcquiredSize
-          try {
-            if (deserStream == null) {
-              deserStream = serializerInstance match {
-                case poolAware: PoolAwareSerializerInstance =>
-                  poolAware.deserializeStreamWithPool(inputStream, readerSlabPool)
-                case _ =>
-                  serializerInstance.deserializeStream(inputStream)
-              }
-              batchIter = deserStream.asKeyValueIterator
-                .asInstanceOf[BaseSerializedTableIterator]
-            }
-            var keepGoing = true
-            while (keepGoing && !closed.get() && batchIter.hasNext) {
-              val nextSize = math.max(1L, batchIter.peekNextBatchSize().getOrElse(0L))
-              val quotaForBatch = if (heldPreAcquired > 0L) {
-                val q = heldPreAcquired
-                heldPreAcquired = 0L
-                q
-              } else if (heldPreAcquired < 0L) {
-                heldPreAcquired = 0L
-                0L
-              } else {
-                limiterAcquireCount.foreach(_ += 1)
-                if (limiter.acquire(nextSize)) {
-                  nextSize
-                } else {
-                  limiterAcquireFailCount.foreach(_ += 1)
-                  // Do not block the shared readerPool thread; return block to task pending queue.
-                  if (!closed.get()) {
-                    queued.offer(PendingBlock(deserStream, batchIter, inputStream, nextSize))
-                    handedOffPending = true
-                    if (closed.get()) {
-                      drainQueuedAndClose()
-                    }
-                  }
-                  keepGoing = false
-                  0L
-                }
-              }
-              if (keepGoing) {
-                var offered = false
-                try {
-                  val batch = batchIter.next()
-                  if (closed.get()) {
-                    batch match {
-                      case (_, cb: ColumnarBatch) => cb.close()
-                      case _ =>
-                    }
-                  } else {
-                    queued.offer(DataItem(batch, quotaForBatch))
-                    offered = true
-                    if (closed.get()) {
-                      drainQueuedAndClose()
-                    }
-                  }
-                } finally {
-                  if (!offered && quotaForBatch > 0L) {
-                    limiter.release(quotaForBatch)
-                  }
-                }
-              }
-            }
-          } catch {
-            case t: Throwable =>
-              if (!closed.get()) {
-                queued.offer(ErrorItem(t))
-              }
-          } finally {
-            if (heldPreAcquired > 0L) {
-              limiter.release(heldPreAcquired)
-            }
-            if (!handedOffPending) {
-              closeStreamQuietly(deserStream, inputStream)
-            }
-            inFlightBlocks.decrementAndGet()
-            queued.offer(BlockDone)
-          }
-          None
-        })
-        activeFutures.offer(fut)
+        val fut = RapidsShuffleInternalManagerBase.queueReadTask(task)
+        task.future = fut
+        if (closed.get()) {
+          fut.cancel(true)
+        }
       } catch {
         case t: Throwable =>
-          if (preAcquiredSize > 0L) {
-            limiter.release(preAcquiredSize)
+          activeTasks.remove(task)
+          if (task.started.compareAndSet(false, true)) {
+            if (preAcquiredSize > 0L) {
+              limiter.release(preAcquiredSize)
+            }
+            inFlightBlocks.decrementAndGet()
+            openBlocks.decrementAndGet()
+            closeStreamQuietly(initDeser, inputStream)
+            task.done.countDown()
           }
-          inFlightBlocks.decrementAndGet()
-          closeStreamQuietly(initDeser, inputStream)
           throw t
       }
     }
 
     private def drainPendingAndFetched(): Unit = {
-      pruneDoneFutures()
       var canResume = true
       while (canResume && !closed.get() && !pendingBlocks.isEmpty &&
           inFlightBlocks.get() < maxInFlightBlocks) {
@@ -1526,20 +1604,23 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         limiterAcquireCount.foreach(_ += 1)
         if (limiter.acquire(pb.nextBatchSize)) {
           pendingBlocks.poll()
-          runBlockDecode(pb.deserStream, pb.batchIter, pb.inputStream, pb.nextBatchSize)
+          runBlockDecode(pb.deserStream, pb.batchIter, pb.inputStream, pb.nextBatchSize,
+            forceFirstBatch = false, isNewBlock = false)
         } else if (queued.isEmpty && inFlightBlocks.get() == 0) {
           // Force forward progress even if a single batch exceeds maxBytesInFlight.
           limiterAcquireFailCount.foreach(_ += 1)
           pendingBlocks.poll()
-          runBlockDecode(pb.deserStream, pb.batchIter, pb.inputStream, -1L)
+          runBlockDecode(pb.deserStream, pb.batchIter, pb.inputStream, 0L,
+            forceFirstBatch = true, isNewBlock = false)
         } else {
           limiterAcquireFailCount.foreach(_ += 1)
           canResume = false
         }
       }
-      if (pendingBlocks.isEmpty) {
+      if (pendingBlocks.isEmpty && queuedPendingBlocks.get() == 0) {
         while (!closed.get() &&
             fetcherIterator.hasNext &&
+            openBlocks.get() < maxInFlightBlocks &&
             inFlightBlocks.get() < maxInFlightBlocks &&
             (fetcherIterator.resultCount > 0 || (queued.isEmpty && inFlightBlocks.get() == 0))) {
           val readBlockedStart = System.nanoTime()
@@ -1547,42 +1628,49 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           val ioWaitThisBlock = System.nanoTime() - readBlockedStart
           ioWaitTimeNs.foreach(_ += ioWaitThisBlock)
           shuffleReadTimeNs.foreach(_ += ioWaitThisBlock)
-          runBlockDecode(null, null, inputStream, 0L)
+          runBlockDecode(null, null, inputStream, 0L, forceFirstBatch = false, isNewBlock = true)
         }
       }
     }
 
     private def advanceIfNeeded(): Boolean = {
-      while (nextRecord == null) {
+      var exhausted = false
+      while (nextRecord == null && !exhausted && !closed.get()) {
         drainPendingAndFetched()
         if (queued.isEmpty && pendingBlocks.isEmpty &&
             inFlightBlocks.get() == 0 && !fetcherIterator.hasNext) {
-          return false
-        }
-        val waitStart = System.nanoTime()
-        val item = queued.take()
-        val waitNs = System.nanoTime() - waitStart
-        deserWaitTimeNs.foreach(_ += waitNs)
-        deserializationTimeNs.foreach(_ += waitNs)
-        shuffleReadTimeNs.foreach(_ += waitNs)
-        item match {
-          case DataItem(rec, quota) =>
-            if (quota > 0L) {
-              limiter.release(quota)
-            }
-            nextRecord = rec
-            drainPendingAndFetched()
-          case pb: PendingBlock =>
-            limiterPendingBlockCount.foreach(_ += 1)
-            pendingBlocks.offer(pb)
-            drainPendingAndFetched()
-          case ErrorItem(t) =>
-            throw t
-          case _ =>
-            // BlockDone: continue draining or waiting for remaining active blocks
+          closeShuffleReadRange()
+          if (readerSlabPool != null) {
+            readerSlabPool.close()
+          }
+          exhausted = true
+        } else {
+          val waitStart = System.nanoTime()
+          val item = queued.take()
+          val waitNs = System.nanoTime() - waitStart
+          deserWaitTimeNs.foreach(_ += waitNs)
+          deserializationTimeNs.foreach(_ += waitNs)
+          shuffleReadTimeNs.foreach(_ += waitNs)
+          item match {
+            case DataItem(rec, quota) =>
+              if (quota > 0L) {
+                limiter.release(quota)
+              }
+              nextRecord = rec
+              drainPendingAndFetched()
+            case pb: PendingBlock =>
+              queuedPendingBlocks.decrementAndGet()
+              limiterPendingBlockCount.foreach(_ += 1)
+              pendingBlocks.offer(pb)
+              drainPendingAndFetched()
+            case ErrorItem(t) =>
+              throw t
+            case _ =>
+              // BlockDone: continue draining or waiting for remaining active blocks
+          }
         }
       }
-      true
+      nextRecord != null
     }
 
     override def hasNext: Boolean = {
@@ -1613,8 +1701,32 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         result
       }
 
-      if (!hasNext) {
+      if (fallbackIter != null) {
+        var exhausted = false
+        try {
+          exhausted = !fallbackIter.hasNext
+        } catch {
+          case t: Throwable =>
+            res match {
+              case (_, cb: ColumnarBatch) =>
+                try {
+                  cb.close()
+                } catch {
+                  case sup: Throwable => t.addSuppressed(sup)
+                }
+              case _ =>
+            }
+            throw t
+        }
+        if (exhausted) {
+          closeShuffleReadRange()
+        }
+      } else if (queued.isEmpty && pendingBlocks.isEmpty &&
+          inFlightBlocks.get() == 0 && !fetcherIterator.hasNext) {
         closeShuffleReadRange()
+        if (readerSlabPool != null) {
+          readerSlabPool.close()
+        }
       }
 
       res

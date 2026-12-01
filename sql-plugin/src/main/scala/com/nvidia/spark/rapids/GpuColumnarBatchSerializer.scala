@@ -22,14 +22,15 @@ import java.nio.ByteBuffer
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 
-import ai.rapids.cudf.{Cuda, HostColumnVector, HostMemoryBuffer, JCudfSerialization}
+import ai.rapids.cudf.{Cuda, DefaultHostMemoryAllocator, HostColumnVector, HostMemoryBuffer, JCudfSerialization}
 import ai.rapids.cudf.JCudfSerialization.SerializedTableHeader
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.KudoSerializedTableColumn.SER_CHECK_SCHEMA
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
-import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRetryNoSplit, SizeProvider}
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRetryBlock, withRetryNoSplit, SizeProvider}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
+import com.nvidia.spark.rapids.jni.{CpuRetryOOM, CpuSplitAndRetryOOM}
 import com.nvidia.spark.rapids.jni.kudo.{KudoSerializer, KudoTableHeader, WriteInput}
 
 import org.apache.spark.TaskContext
@@ -376,11 +377,7 @@ object SerializedTableColumn {
 }
 
 /**
- * Serializer instance for serializing `ColumnarBatch`s for use during shuffle with
- * `KudoSerializer`
- * @param metrics map of GpuMetric contains serializer specific metrics
- * @param dataTypes data types of the columns in the batch
- * @param measureBufferCopyTime whether to measure the buffer copy time
+ * Serializer instance mixin supporting task-scoped slab pooling for Kudo deserialization streams.
  */
 trait PoolAwareSerializerInstance {
   def deserializeStreamWithPool(
@@ -388,6 +385,102 @@ trait PoolAwareSerializerInstance {
       slabPool: DirectKudoInputStreams.ReaderSlabPool): DeserializationStream
 }
 
+object PoolAwareSerializerInstance {
+  /**
+   * Create a task-scoped ReaderSlabPool backed by non-blocking HostAlloc.tryAlloc when HostAlloc
+   * is active, so slab allocation never blocks/throws on small host limits or host memory pressure.
+   */
+  def createReaderSlabPool(): DirectKudoInputStreams.ReaderSlabPool = {
+    new DirectKudoInputStreams.ReaderSlabPool((size: Int) => {
+      if (DefaultHostMemoryAllocator.get().isInstanceOf[HostAlloc]) {
+        withRetryBlock {
+          try {
+            HostAlloc.tryAlloc(size, preferPinned = false).orNull
+          } catch {
+            case _: CpuRetryOOM | _: CpuSplitAndRetryOOM => null
+          }
+        }
+      } else {
+        HostMemoryBuffer.allocate(size, false)
+      }
+    })
+  }
+
+  private[rapids] def createKudoDeserializationStream(
+      in: InputStream,
+      deserTime: GpuMetric,
+      stalledByInputStream: GpuMetric,
+      slabPool: DirectKudoInputStreams.ReaderSlabPool): DeserializationStream = {
+    new DeserializationStream {
+      private[this] val directReadable: Option[DirectKudoInputStreams.HostBufferReadable] =
+        in match {
+          case r: DirectKudoInputStreams.HostBufferReadable =>
+            if (stalledByInputStream eq NoopMetric) {
+              Some(r)
+            } else {
+              Some(new DirectKudoInputStreams.HostBufferReadable {
+                override def readFullyIntoHostBuffer(
+                    dst: HostMemoryBuffer, dstOffset: Long, length: Int): Unit = {
+                  val start = System.nanoTime()
+                  try {
+                    r.readFullyIntoHostBuffer(dst, dstOffset, length)
+                  } finally {
+                    stalledByInputStream += (System.nanoTime() - start)
+                  }
+                }
+              })
+            }
+          case _ => None
+        }
+      private[this] val baseIn: InputStream =
+        if (stalledByInputStream eq NoopMetric) in
+        else new InputStreamWrapper(in, stalledByInputStream)
+      private[this] val dIn: DataInputStream =
+        if (directReadable.isDefined || baseIn.isInstanceOf[BufferedInputStream]) {
+          new DataInputStream(baseIn)
+        } else {
+          new DataInputStream(new BufferedInputStream(baseIn))
+        }
+
+      override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] = {
+        new KudoSerializedBatchIterator(dIn, deserTime, directReadable, slabPool)
+      }
+
+      override def asIterator: Iterator[Any] = {
+        // This method is never called by shuffle code.
+        throw new UnsupportedOperationException
+      }
+
+      override def readKey[T]()(implicit classType: ClassTag[T]): T = {
+        // We skipped serialization of the key in writeKey(), so just return a dummy value since
+        // this is going to be discarded anyways.
+        null.asInstanceOf[T]
+      }
+
+      override def readValue[T]()(implicit classType: ClassTag[T]): T = {
+        // This method should never be called by shuffle code.
+        throw new UnsupportedOperationException
+      }
+
+      override def readObject[T]()(implicit classType: ClassTag[T]): T = {
+        // This method is never called by shuffle code.
+        throw new UnsupportedOperationException
+      }
+
+      override def close(): Unit = {
+        dIn.close()
+      }
+    }
+  }
+}
+
+/**
+ * Serializer instance for serializing `ColumnarBatch`s for use during shuffle with
+ * `KudoSerializer`
+ * @param metrics map of GpuMetric contains serializer specific metrics
+ * @param dataTypes data types of the columns in the batch
+ * @param measureBufferCopyTime whether to measure the buffer copy time
+ */
 private class KudoSerializerInstance(
     val metrics: Map[String, GpuMetric],
     val dataTypes: Array[DataType],
@@ -510,51 +603,8 @@ private class KudoSerializerInstance(
   def deserializeStreamWithPool(
       in: InputStream,
       slabPool: DirectKudoInputStreams.ReaderSlabPool): DeserializationStream = {
-    new DeserializationStream {
-      private[this] val directReadable: Option[DirectKudoInputStreams.HostBufferReadable] =
-        in match {
-          case r: DirectKudoInputStreams.HostBufferReadable => Some(r)
-          case _ => None
-        }
-      private[this] val baseIn: InputStream =
-        if (stalledByInputStream eq NoopMetric) in
-        else new InputStreamWrapper(in, stalledByInputStream)
-      private[this] val dIn: DataInputStream =
-        if (directReadable.isDefined || baseIn.isInstanceOf[BufferedInputStream]) {
-          new DataInputStream(baseIn)
-        } else {
-          new DataInputStream(new BufferedInputStream(baseIn))
-        }
-
-      override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] = {
-        new KudoSerializedBatchIterator(dIn, deserTime, directReadable, slabPool)
-      }
-
-      override def asIterator: Iterator[Any] = {
-        // This method is never called by shuffle code.
-        throw new UnsupportedOperationException
-      }
-
-      override def readKey[T]()(implicit classType: ClassTag[T]): T = {
-        // We skipped serialization of the key in writeKey(), so just return a dummy value since
-        // this is going to be discarded anyways.
-        null.asInstanceOf[T]
-      }
-
-      override def readValue[T]()(implicit classType: ClassTag[T]): T = {
-        // This method should never be called by shuffle code.
-        throw new UnsupportedOperationException
-      }
-
-      override def readObject[T]()(implicit classType: ClassTag[T]): T = {
-        // This method is never called by shuffle code.
-        throw new UnsupportedOperationException
-      }
-
-      override def close(): Unit = {
-        dIn.close()
-      }
-    }
+    PoolAwareSerializerInstance.createKudoDeserializationStream(
+      in, deserTime, stalledByInputStream, slabPool)
   }
 
   // These methods are never called by shuffle code.
@@ -641,51 +691,8 @@ private class KudoGpuSerializerInstance(
   def deserializeStreamWithPool(
       in: InputStream,
       slabPool: DirectKudoInputStreams.ReaderSlabPool): DeserializationStream = {
-    new DeserializationStream {
-      private[this] val directReadable: Option[DirectKudoInputStreams.HostBufferReadable] =
-        in match {
-          case r: DirectKudoInputStreams.HostBufferReadable => Some(r)
-          case _ => None
-        }
-      private[this] val baseIn: InputStream =
-        if (stalledByInputStream eq NoopMetric) in
-        else new InputStreamWrapper(in, stalledByInputStream)
-      private[this] val dIn: DataInputStream =
-        if (directReadable.isDefined || baseIn.isInstanceOf[BufferedInputStream]) {
-          new DataInputStream(baseIn)
-        } else {
-          new DataInputStream(new BufferedInputStream(baseIn))
-        }
-
-      override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] = {
-        new KudoSerializedBatchIterator(dIn, deserTime, directReadable, slabPool)
-      }
-
-      override def asIterator: Iterator[Any] = {
-        // This method is never called by shuffle code.
-        throw new UnsupportedOperationException
-      }
-
-      override def readKey[T]()(implicit classType: ClassTag[T]): T = {
-        // We skipped serialization of the key in writeKey(), so just return a dummy value since
-        // this is going to be discarded anyways.
-        null.asInstanceOf[T]
-      }
-
-      override def readValue[T]()(implicit classType: ClassTag[T]): T = {
-        // This method should never be called by shuffle code.
-        throw new UnsupportedOperationException
-      }
-
-      override def readObject[T]()(implicit classType: ClassTag[T]): T = {
-        // This method is never called by shuffle code.
-        throw new UnsupportedOperationException
-      }
-
-      override def close(): Unit = {
-        dIn.close()
-      }
-    }
+    PoolAwareSerializerInstance.createKudoDeserializationStream(
+      in, deserTime, stalledByInputStream, slabPool)
   }
 
   // These methods are never called by shuffle code.
@@ -827,9 +834,7 @@ class KudoSerializedBatchIterator(
         // The previous batches should be able to be spilled by itself.
         val buffer = {
           val sliced = if (taskSlabPool != null) {
-            withRetryNoSplit[HostMemoryBuffer] {
-              taskSlabPool.trySlice(header.getTotalDataLen)
-            }
+            taskSlabPool.trySlice(header.getTotalDataLen)
           } else {
             null
           }
