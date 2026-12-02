@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids.spill
 import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException, RandomAccessFile}
 import java.nio.ByteBuffer
 import java.nio.channels.{FileChannel, WritableByteChannel}
+import java.util.Objects
 
 import scala.util.control.NonFatal
 
@@ -465,6 +466,13 @@ class SpillablePartialFileHandle private (
     withActiveWrite(writeBytesInternal(bytes, offset, length))
 
   private def writeBytesInternal(bytes: Array[Byte], offset: Int, length: Int): Unit = {
+    if (!shouldUseFile) {
+      Objects.requireNonNull(bytes, "bytes")
+      if (offset < 0 || length < 0 || offset > bytes.length - length) {
+        throw new IndexOutOfBoundsException()
+      }
+      if (length == 0) return
+    }
     prepareWrite(length) match {
       case Some(records: OwnedRecordBuffer) =>
         try {

@@ -444,4 +444,35 @@ class OwnedRecordBufferSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
     assert(!file.exists())
   }
+
+  test("raw write validates null and bounds without corrupting writePosition or spilling") {
+    val file = Files.createTempFile("owned-write-bounds", ".bin").toFile
+    val payload = Array.tabulate[Byte](256)(i => (i * 7).toByte)
+    withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+        initialCapacity = 1024L,
+        maxBufferSize = 4L * 1024 * 1024,
+        memoryThreshold = 1.0,
+        spillFile = file,
+        retainRecords = true)) { handle =>
+      handle.write(payload, 0, payload.length)
+      assert(!handle.isSpilled)
+
+      assertThrows[NullPointerException](handle.write(null, 0, 1))
+      assertThrows[IndexOutOfBoundsException](handle.write(payload, -1, 1))
+      assertThrows[IndexOutOfBoundsException](handle.write(payload, 0, -5))
+      assertThrows[IndexOutOfBoundsException](handle.write(payload, 200, 100))
+
+      // Invalid writes must not spill the handle or corrupt writePosition.
+      assert(!handle.isSpilled)
+      handle.write(payload, 0, 0)
+      handle.write(payload, 0, payload.length)
+      handle.finishWrite()
+
+      val expected = payload ++ payload
+      val actual = new Array[Byte](expected.length)
+      assert(handle.readAt(0, actual, 0, actual.length) == actual.length)
+      assert(actual.sameElements(expected))
+    }
+    assert(!file.exists())
+  }
 }

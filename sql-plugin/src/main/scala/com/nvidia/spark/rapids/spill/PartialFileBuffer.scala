@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids.spill
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.{GatheringByteChannel, WritableByteChannel}
-import java.util.{ArrayList, IdentityHashMap}
+import java.util.{ArrayList, IdentityHashMap, Objects}
 
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.SegmentedHostOutputStream.OwnedBuffer
@@ -214,7 +214,11 @@ private[spill] final class OwnedRecordBuffer extends PartialFileBuffer {
 
   override def setBytes(offset: Long, bytes: Array[Byte], start: Int, length: Int): Unit = {
     require(offset == size)
-    if (length <= 0) return
+    Objects.requireNonNull(bytes, "bytes")
+    if (start < 0 || length < 0 || start > bytes.length - length) {
+      throw new IndexOutOfBoundsException()
+    }
+    if (length == 0) return
     val currentTail = sharedTail
     val currentAvail =
       if (currentTail == null) 0 else (currentTail.getLength - sharedTailPos).toInt

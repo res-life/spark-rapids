@@ -382,4 +382,66 @@ class DirectKudoOutputStreamsSuite extends AnyFunSuite {
       }
     }
   }
+
+  test("DirectKudoOutputStreams Lz4 and Zstd compress accurately into heap-fallback slabs") {
+    assume(PinnedMemoryPool.getTotalPoolSizeBytes == 0L &&
+      PageableMemoryPool.getTotalPoolSizeBytes == 0L,
+      "Requires uninitialized pinned/pageable pools so HostAlloc(0) forces heap-fallback slabs")
+    val rng = new Random(77)
+    val payload = new Array[Byte](48 * 1024)
+    for (i <- 0 until 32 * 1024) { payload(i) = (i % 19).toByte }
+    val randomTail = new Array[Byte](16 * 1024)
+    rng.nextBytes(randomTail)
+    System.arraycopy(randomTail, 0, payload, 32 * 1024, randomTail.length)
+
+    withResource(HostMemoryBuffer.allocate(payload.length, false)) { src =>
+      src.setBytes(0, payload, 0, payload.length)
+      HostAlloc.initialize(0L)
+      try {
+        withResource(new DirectKudoOutputStreams.ScratchPool()) { scratchPool =>
+          // LZ4 into heap-fallback slab
+          withResource(new SegmentedHostOutputStream.SlabPool()) { pool =>
+            withResource(new SegmentedHostOutputStream(pool)) { target =>
+              val lz4 = new DirectKudoOutputStreams.Lz4(target, 32 * 1024, scratchPool)
+              withResource(lz4) { out =>
+                out.write(src, 0, payload.length)
+              }
+              withResource(target.takeBuffer()) { owned =>
+                assert(owned.hasHeapSegments)
+                val codec = new LZ4CompressionCodec(new SparkConf(false))
+                val decoded = withResource(codec.compressedInputStream(
+                    new ByteArrayInputStream(toBytes(owned)))) { in =>
+                  IOUtils.toByteArray(in)
+                }
+                assert(decoded.sameElements(payload))
+              }
+            }
+          }
+
+          // Zstd into heap-fallback slab (covers writeDirectCompressedStream heap-scratch path)
+          if (DirectKudoOutputStreams.isZstdDirectSupported()) {
+            withResource(new SegmentedHostOutputStream.SlabPool()) { pool =>
+              withResource(new SegmentedHostOutputStream(pool)) { target =>
+                withResource(new DirectKudoOutputStreams.Zstd(target, 1, scratchPool)) { out =>
+                  out.write(payload, 0, 500)
+                  out.write(src, 500, payload.length - 500)
+                }
+                withResource(target.takeBuffer()) { owned =>
+                  assert(owned.hasHeapSegments)
+                  val codec = new ZStdCompressionCodec(new SparkConf(false))
+                  val decoded = withResource(codec.compressedInputStream(
+                      new ByteArrayInputStream(toBytes(owned)))) { in =>
+                    IOUtils.toByteArray(in)
+                  }
+                  assert(decoded.sameElements(payload))
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        HostAlloc.initialize(-1L)
+      }
+    }
+  }
 }

@@ -309,6 +309,13 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
   private case class DirectZstd(level: Int) extends DirectCodecMode
   private case object FallbackCodec extends DirectCodecMode
 
+  private def isSparkLz4Codec(wrapped: OutputStream): Boolean = {
+    val codecName = sparkConf.get(config.IO_COMPRESSION_CODEC).trim
+    val isBuiltInLz4 = codecName.equalsIgnoreCase("lz4") ||
+      codecName == classOf[org.apache.spark.io.LZ4CompressionCodec].getName
+    isBuiltInLz4 && wrapped.isInstanceOf[net.jpountz.lz4.LZ4BlockOutputStream]
+  }
+
   private def isSparkZstdCodec(wrapped: OutputStream): Boolean = {
     val codecName = sparkConf.get(config.IO_COMPRESSION_CODEC).trim
     val isBuiltInZstd = codecName.equalsIgnoreCase("zstd") ||
@@ -344,8 +351,14 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
           } else {
             try {
               if (wrapped != null &&
-                  wrapped.isInstanceOf[net.jpountz.lz4.LZ4BlockOutputStream]) {
-                DirectLz4(sparkConf.get(config.IO_COMPRESSION_LZ4_BLOCKSIZE).toInt)
+                  sparkConf.get(config.SHUFFLE_COMPRESS) &&
+                  isSparkLz4Codec(wrapped)) {
+                val blockSize = sparkConf.get(config.IO_COMPRESSION_LZ4_BLOCKSIZE)
+                if (blockSize >= 64L && blockSize <= (1L << 25)) {
+                  DirectLz4(blockSize.toInt)
+                } else {
+                  FallbackCodec
+                }
               } else if (wrapped != null &&
                   DirectKudoOutputStreams.isZstdDirectSupported &&
                   sparkConf.get(config.SHUFFLE_COMPRESS) &&

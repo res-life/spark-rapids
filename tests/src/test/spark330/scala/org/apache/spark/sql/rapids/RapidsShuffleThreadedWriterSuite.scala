@@ -2084,8 +2084,10 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     checkCodec(compress = true, codec = Some("snappy"), expectedMode = "FallbackCodec")
     checkCodec(compress = true, codec = Some("lz4"), expectedMode = "FallbackCodec",
       encrypt = true)
-    // Custom codec class name containing "zstd" must not be misidentified as Spark Zstd.
+    // Custom codec class names must not be misidentified as Spark built-in LZ4 or Zstd.
     checkCodec(compress = true, codec = Some("com.example.FakeZstdCodec"),
+      expectedMode = "FallbackCodec", verifyDecode = false)
+    checkCodec(compress = true, codec = Some("com.example.FakeLz4Codec"),
       expectedMode = "FallbackCodec", verifyDecode = false)
   }
 
