@@ -21,7 +21,7 @@ import java.net.URI
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.channels.SeekableByteChannel
 import java.nio.charset.StandardCharsets
-import java.util.{Collections, Locale}
+import java.util.{Arrays, Collections, Locale}
 
 import scala.annotation.tailrec
 import scala.collection.JavaConverters._
@@ -48,7 +48,6 @@ import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, GpuParquetCrypto, GpuTypeShims,
   ParquetMissingStructShims, ParquetVariantShims, ShimFilePartitionReaderFactory, SparkShimImpl}
 import com.nvidia.spark.rapids.shims.parquet.{GpuParquetUtilsShims, ParquetLegacyNanoAsLongShims, ParquetSchemaClipShims, ParquetStringPredShims}
-import org.apache.commons.io.output.{CountingOutputStream, NullOutputStream}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.IOUtils
@@ -1877,18 +1876,23 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
     false
   }
 
-  @scala.annotation.nowarn(
-    "msg=constructor NullOutputStream in class NullOutputStream is deprecated"
-  )
+  private def buildFooterMetadata(
+      blocks: Seq[BlockMetaData],
+      schema: MessageType): ParquetMetadata = {
+    val fileMeta = new FileMetaData(schema, Collections.emptyMap[String, String],
+      ParquetPartitionReader.PARQUET_CREATOR)
+    new ParquetMetadata(fileMeta, blocks.asJava)
+  }
+
   protected def calculateParquetFooterSize(
       currentChunkedBlocks: Seq[BlockMetaData],
       schema: MessageType): Long = {
     // Calculate size of the footer metadata.
     // This uses the column metadata from the original file, but that should
     // always be at least as big as the updated metadata in the output.
-    val out = new CountingOutputStream(new NullOutputStream)
-    writeFooter(out, currentChunkedBlocks, schema)
-    out.getByteCount
+    GpuParquetScanFooterBuf.measureFooterSize(
+      ParquetPartitionReader.PARQUET_VERSION,
+      buildFooterMetadata(currentChunkedBlocks, schema))
   }
 
   /**
@@ -1926,12 +1930,10 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       out: OutputStream,
       blocks: Seq[BlockMetaData],
       schema: MessageType): Unit = {
-    val fileMeta = new FileMetaData(schema, Collections.emptyMap[String, String],
-      ParquetPartitionReader.PARQUET_CREATOR)
-    val metadataConverter = new ParquetMetadataConverter
-    val footer = new ParquetMetadata(fileMeta, blocks.asJava)
-    val meta = metadataConverter.toParquetMetadata(ParquetPartitionReader.PARQUET_VERSION, footer)
-    org.apache.parquet.format.Util.writeFileMetaData(meta, out)
+    GpuParquetScanFooterBuf.writeBufferedFooter(
+      ParquetPartitionReader.PARQUET_VERSION,
+      buildFooterMetadata(blocks, schema),
+      out)
   }
 
   /**
@@ -1950,17 +1952,24 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       realStartOffset: Long): Seq[BlockMetaData] = {
     val outputBlocks = new ArrayBuffer[BlockMetaData](blocks.length)
     var totalBytesToCopy = 0L
-    blocks.foreach { block =>
-      val columns = block.getColumns.asScala
-      val outputColumns = new ArrayBuffer[ColumnChunkMetaData](columns.length)
-      columns.foreach { column =>
+    val blockIt = blocks.iterator
+    while (blockIt.hasNext) {
+      val block = blockIt.next()
+      val cols = block.getColumns
+      val numCols = cols.size()
+      val outputColumns = new ArrayBuffer[ColumnChunkMetaData](numCols)
+      var ci = 0
+      while (ci < numCols) {
+        val column = cols.get(ci)
         // update column metadata to reflect new position in the output file
         val startPosCol = column.getStartingPos
-        val offsetAdjustment = realStartOffset + totalBytesToCopy - startPosCol
-        val newDictOffset = if (column.getDictionaryPageOffset > 0) {
-          column.getDictionaryPageOffset + offsetAdjustment
+        val newStartPos = realStartOffset + totalBytesToCopy
+        val offsetAdjustment = newStartPos - startPosCol
+        val dictOff = column.getDictionaryPageOffset
+        val newDictOffset = if (dictOff > 0) {
+          dictOff + offsetAdjustment
         } else {
-          0
+          0L
         }
         val columnSize = column.getTotalSize
         //noinspection ScalaDeprecation
@@ -1970,13 +1979,14 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
           column.getCodec,
           column.getEncodingStats,
           column.getEncodings,
-          column.getStatistics,
-          column.getStartingPos + offsetAdjustment,
+          null,
+          newStartPos,
           newDictOffset,
           column.getValueCount,
           columnSize,
           column.getTotalUncompressedSize)
         totalBytesToCopy += columnSize
+        ci += 1
       }
       outputBlocks += GpuParquetUtils.newBlockMeta(block, outputColumns.toSeq)
     }
@@ -2213,7 +2223,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
             columnCodec,
             column.getEncodingStats,
             column.getEncodings,
-            column.getStatistics,
+            null,
             columnStartingPos,
             columnDictOffset,
             column.getValueCount,
@@ -4215,5 +4225,137 @@ object ParquetPartitionReader {
         c.getTotalSize
       }
     }.sum
+  }
+}
+
+private[parquet] object GpuParquetScanFooterBuf {
+  private[parquet] val INITIAL_CAPACITY = 64 * 1024
+  private[parquet] val MAX_RETAINED_BYTES = 1024 * 1024
+  private val MAX_ARRAY_SIZE = Int.MaxValue - 8
+
+  private val METADATA_CONVERTER = new ParquetMetadataConverter()
+
+  private final class FooterBufferOutputStream(initialCapacity: Int) extends OutputStream {
+    private var buf: Array[Byte] = new Array[Byte](initialCapacity)
+    private var count: Int = 0
+    var inUse: Boolean = false
+
+    def capacity: Int = buf.length
+
+    def reset(): Unit = {
+      count = 0
+    }
+
+    def writeTo(out: OutputStream): Unit = {
+      out.write(buf, 0, count)
+    }
+
+    override def write(b: Int): Unit = {
+      ensureCapacity(count + 1)
+      buf(count) = b.toByte
+      count += 1
+    }
+
+    override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+      val blen = b.length
+      if (off < 0 || len < 0 || len > blen - off) {
+        throw new IndexOutOfBoundsException()
+      }
+      if (len > 0) {
+        ensureCapacity(count + len)
+        System.arraycopy(b, off, buf, count, len)
+        count += len
+      }
+    }
+
+    private def ensureCapacity(minCapacity: Int): Unit = {
+      if (minCapacity < 0) {
+        throw new OutOfMemoryError("Footer buffer size overflow")
+      }
+      if (minCapacity > buf.length) {
+        grow(minCapacity)
+      }
+    }
+
+    private def grow(minCapacity: Int): Unit = {
+      val oldCapacity = buf.length
+      var newCapacity = oldCapacity << 1
+      if (newCapacity < 0 || newCapacity < minCapacity) {
+        newCapacity = minCapacity
+      }
+      if (newCapacity > MAX_ARRAY_SIZE) {
+        newCapacity = if (minCapacity > MAX_ARRAY_SIZE) Int.MaxValue else MAX_ARRAY_SIZE
+      }
+      buf = Arrays.copyOf(buf, newCapacity)
+    }
+  }
+
+  private final class FooterSizeCounterOutputStream extends OutputStream {
+    var count: Long = 0L
+
+    override def write(b: Int): Unit = {
+      count += 1L
+    }
+
+    override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+      val blen = b.length
+      if (off < 0 || len < 0 || len > blen - off) {
+        throw new IndexOutOfBoundsException()
+      }
+      count += len
+    }
+  }
+
+  private val tlBuf = new ThreadLocal[FooterBufferOutputStream]()
+
+  private[parquet] def currentThreadRetainedCapacity: Int = {
+    val b = tlBuf.get()
+    if (b == null) 0 else b.capacity
+  }
+
+  private[parquet] def clearThreadLocalBuffer(): Unit = {
+    tlBuf.remove()
+  }
+
+  def measureFooterSize(
+      version: Int,
+      footer: ParquetMetadata): Long = {
+    val meta = METADATA_CONVERTER.toParquetMetadata(version, footer)
+    val counter = new FooterSizeCounterOutputStream()
+    Util.writeFileMetaData(meta, counter)
+    counter.count
+  }
+
+  def writeBufferedFooter(
+      version: Int,
+      footer: ParquetMetadata,
+      out: OutputStream): Unit = {
+    val meta = METADATA_CONVERTER.toParquetMetadata(version, footer)
+    val pooled = tlBuf.get()
+    val isPooled = pooled == null || !pooled.inUse
+    val buf = if (pooled == null) {
+      val created = new FooterBufferOutputStream(INITIAL_CAPACITY)
+      tlBuf.set(created)
+      created
+    } else if (pooled.inUse) {
+      new FooterBufferOutputStream(INITIAL_CAPACITY)
+    } else {
+      pooled
+    }
+    buf.inUse = true
+    buf.reset()
+    try {
+      Util.writeFileMetaData(meta, buf)
+      buf.writeTo(out)
+    } finally {
+      buf.inUse = false
+      if (isPooled) {
+        if (buf.capacity > MAX_RETAINED_BYTES) {
+          tlBuf.remove()
+        } else {
+          buf.reset()
+        }
+      }
+    }
   }
 }
