@@ -51,6 +51,16 @@ case class GpuAlias(child: Expression, name: String)(
     }
   }
 
+  override def withNewChildInternal(newChild: Expression): GpuAlias = {
+    if (newChild eq child) {
+      this
+    } else {
+      val res = GpuAlias(newChild, name)(exprId, qualifier, explicitMetadata)
+      res.copyTagsFrom(this)
+      res
+    }
+  }
+
   def newInstance(): NamedExpression =
     GpuAlias(child, name)(qualifier = qualifier, explicitMetadata = explicitMetadata)
 
