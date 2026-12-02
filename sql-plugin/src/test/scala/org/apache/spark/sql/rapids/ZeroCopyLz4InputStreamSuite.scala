@@ -410,4 +410,51 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
       intercept[IOException](in.read())
     }
   }
+
+  test("rejects truncated block header with 32 MiB origLen before allocating stage buffer") {
+    val hdr = new Array[Byte](32)
+    val magic = "LZ4Block".getBytes("US-ASCII")
+    System.arraycopy(magic, 0, hdr, 0, magic.length)
+    hdr(8) = 0x2f.toByte // METHOD_LZ4 with compressionLevel = 25 (max 32 MiB)
+    val compLen = 5000
+    val origLen = 32 * 1024 * 1024
+    hdr(9) = (compLen & 0xff).toByte
+    hdr(10) = ((compLen >>> 8) & 0xff).toByte
+    hdr(11) = ((compLen >>> 16) & 0xff).toByte
+    hdr(12) = ((compLen >>> 24) & 0xff).toByte
+    hdr(13) = (origLen & 0xff).toByte
+    hdr(14) = ((origLen >>> 8) & 0xff).toByte
+    hdr(15) = ((origLen >>> 16) & 0xff).toByte
+    hdr(16) = ((origLen >>> 24) & 0xff).toByte
+
+    def makeManaged(): (io.netty.buffer.ByteBuf, NettyManagedBuffer) = {
+      val bb = Unpooled.directBuffer(hdr.length)
+      bb.writeBytes(hdr)
+      (bb, new NettyManagedBuffer(bb))
+    }
+
+    // Exercise refillStage() path via read()
+    val (bb1, m1) = makeManaged()
+    try {
+      withResource(new ZeroCopyLz4InputStream(m1)) { in =>
+        intercept[EOFException](in.read())
+      }
+    } finally {
+      m1.release()
+    }
+    assert(bb1.refCnt() == 0)
+
+    // Exercise partial-block stage path via readFullyIntoHostBuffer(len < blkOrigLen)
+    val (bb2, m2) = makeManaged()
+    try {
+      withResource(new ZeroCopyLz4InputStream(m2)) { in =>
+        withResource(HostMemoryBuffer.allocate(16, false)) { dst =>
+          intercept[EOFException](in.readFullyIntoHostBuffer(dst, 0L, 16))
+        }
+      }
+    } finally {
+      m2.release()
+    }
+    assert(bb2.refCnt() == 0)
+  }
 }

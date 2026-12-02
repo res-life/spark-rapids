@@ -32,8 +32,8 @@ import com.nvidia.spark.rapids.{DirectKudoInputStreams, GpuColumnarBatchSerializ
 import com.nvidia.spark.rapids.Arm.withResource
 import io.netty.buffer.Unpooled
 import net.jpountz.lz4.LZ4BlockOutputStream
-import org.mockito.ArgumentMatchers.{eq => meq}
-import org.mockito.Mockito.{mock, when}
+import org.mockito.ArgumentMatchers.{any, eq => meq}
+import org.mockito.Mockito.{mock, never, verify, when}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -912,6 +912,160 @@ class RapidsShuffleThreadedReaderSuite
       }
       assert(goodBuf.callsToRetain === 1 && goodBuf.callsToRelease === 1)
       assert(badBuf.callsToRetain === 1 && badBuf.callsToRelease === 1)
+    })
+  }
+
+  test("detectDirectLz4 closes encryption probe stream and skips probe for non-LZ4 env codec") {
+    val testConf = new SparkConf(false)
+    SparkSessionHolder.withSparkSession(testConf, _ => {
+      val localBmId = BlockManagerId("test-client", "test-client", 1)
+      val blockId = ShuffleBlockId(47, 0, 13)
+      val data = Array[Byte](1, 2, 3, 4)
+
+      // 1. Encryption wrapper probe stream must be closed and direct LZ4 disabled.
+      var encProbeClosed = false
+      val encSerMgr = mock(classOf[SerializerManager])
+      when(encSerMgr.encryptionEnabled).thenReturn(false)
+      when(encSerMgr.wrapForEncryption(any(classOf[InputStream]))).thenAnswer { _ =>
+        new InputStream {
+          override def read(): Int = -1
+          override def close(): Unit = { encProbeClosed = true }
+        }
+      }
+      when(encSerMgr.wrapStream(any(), any(classOf[InputStream]))).thenAnswer { inv =>
+        inv.getArgument[InputStream](1)
+      }
+      val bm1 = mock(classOf[BlockManager])
+      when(bm1.blockManagerId).thenReturn(localBmId)
+      when(bm1.getLocalBlockData(meq(blockId)))
+        .thenReturn(new NioManagedBuffer(ByteBuffer.wrap(data)))
+      val tc1 = TaskContext.empty()
+      try {
+        val iter = RapidsShuffleBlockFetcherIterator.makeThreadedIterator(
+          tc1, bm1, SparkEnv.get,
+          Seq((localBmId, Seq((blockId, data.length.toLong, 0)))).iterator,
+          encSerMgr, tc1.taskMetrics.createTempShuffleReadMetrics(),
+          fetchContinuousBlocksInBatch = false, numReaderThreads = 2)
+        val (_, stream) = iter.next()
+        assert(!stream.isInstanceOf[DirectKudoInputStreams.HostBufferReadable])
+        assert(encProbeClosed, "Encryption probe InputStream must be closed")
+        stream.close()
+      } finally {
+        tc1.markTaskCompleted(None)
+      }
+
+      // 2. Env-configured zstd codec skips wrapStream probing during makeThreadedIterator.
+      val zstdSerMgr = mock(classOf[SerializerManager])
+      when(zstdSerMgr.encryptionEnabled).thenReturn(false)
+      val zstdEnv = mock(classOf[SparkEnv])
+      when(zstdEnv.serializerManager).thenReturn(zstdSerMgr)
+      when(zstdEnv.conf).thenReturn(
+        new SparkConf(false)
+          .set(config.SHUFFLE_COMPRESS, true)
+          .set(config.IO_COMPRESSION_CODEC, "zstd"))
+      val bm2 = mock(classOf[BlockManager])
+      when(bm2.blockManagerId).thenReturn(localBmId)
+      val tc2 = TaskContext.empty()
+      try {
+        RapidsShuffleBlockFetcherIterator.makeThreadedIterator(
+          tc2, bm2, zstdEnv, Iterator.empty, zstdSerMgr,
+          tc2.taskMetrics.createTempShuffleReadMetrics(),
+          fetchContinuousBlocksInBatch = false, numReaderThreads = 2)
+        verify(zstdSerMgr, never()).wrapStream(any(), any(classOf[InputStream]))
+      } finally {
+        tc2.markTaskCompleted(None)
+      }
+    })
+  }
+
+  test("end-to-end zero-copy LZ4 multithreaded shuffle read works with non-Kudo serializer") {
+    val testConf = new SparkConf(false)
+    SparkSessionHolder.withSparkSession(testConf, _ => {
+      val numReaderThreads = 2
+      RapidsShuffleInternalManagerBase.startThreadPoolIfNeeded(0, numReaderThreads)
+
+      val reduceId = 14
+      val shuffleId = 48
+      val numMaps = 2
+      val batchesPerMap = 4
+      val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
+        Array(IntegerType), RapidsConf.ShuffleKudoMode.CPU, useKudo = false, false)
+
+      def makeNonKudoLz4Block(mapId: Int): Array[Byte] = {
+        val raw = new ByteArrayOutputStream()
+        val lz4 = new LZ4BlockOutputStream(raw, 4096)
+        val ser = serializer.newInstance().serializeStream(lz4)
+        (0 until batchesPerMap).foreach { b =>
+          withResource(GpuColumnVector.emptyBatchFromTypes(Array.empty)) { emptyBatch =>
+            ser.writeKey(mapId * 10 + b)
+            ser.writeValue(GpuColumnVector.incRefCounts(emptyBatch))
+          }
+        }
+        ser.close()
+        raw.toByteArray
+      }
+
+      val block0 = makeNonKudoLz4Block(0)
+      val block1 = makeNonKudoLz4Block(1)
+      val buf0 = Unpooled.directBuffer(block0.length)
+      buf0.writeBytes(block0)
+      val buf1 = Unpooled.directBuffer(block1.length)
+      buf1.writeBytes(block1)
+      val netty0 = new NettyManagedBuffer(buf0)
+      val netty1 = new NettyManagedBuffer(buf1)
+
+      val blockManager = mock(classOf[BlockManager])
+      val localBmId = BlockManagerId("test-client", "test-client", 1)
+      when(blockManager.blockManagerId).thenReturn(localBmId)
+      when(blockManager.getLocalBlockData(meq(ShuffleBlockId(shuffleId, 0, reduceId))))
+        .thenReturn(netty0)
+      when(blockManager.getLocalBlockData(meq(ShuffleBlockId(shuffleId, 1, reduceId))))
+        .thenReturn(netty1)
+
+      val mapOutputTracker = mock(classOf[MapOutputTracker])
+      val infos = Seq(
+        (ShuffleBlockId(shuffleId, 0, reduceId), block0.length.toLong, 0),
+        (ShuffleBlockId(shuffleId, 1, reduceId), block1.length.toLong, 1))
+      when(mapOutputTracker.getMapSizesByExecutorId(
+        shuffleId, 0, numMaps, reduceId, reduceId + 1))
+        .thenReturn(Seq((localBmId, infos)).iterator)
+
+      val lz4SerMgr = new SerializerManager(
+        serializer,
+        new SparkConf()
+          .set(config.SHUFFLE_COMPRESS, true)
+          .set(config.IO_COMPRESSION_CODEC, "lz4"))
+
+      val shuffleHandle = {
+        val dependency = mock(classOf[GpuShuffleDependency[Int, Int, Int]])
+        when(dependency.serializer).thenReturn(serializer)
+        when(dependency.aggregator).thenReturn(None)
+        when(dependency.keyOrdering).thenReturn(None)
+        new ShuffleHandleWithMetrics[Int, Int, Int](shuffleId, Map.empty, dependency)
+      }
+
+      val tc = TaskContext.empty()
+      try {
+        val shuffleReader = new RapidsShuffleThreadedReader[Int, Int](
+          0, numMaps, reduceId, reduceId + 1, shuffleHandle, tc,
+          tc.taskMetrics.createTempShuffleReadMetrics(),
+          maxBytesInFlight = 1024 * 1024, lz4SerMgr, blockManager,
+          mapOutputTracker = mapOutputTracker, numReaderThreads = numReaderThreads)
+        val results = shuffleReader.read().toArray
+        try {
+          assert(results.length === numMaps * batchesPerMap)
+        } finally {
+          results.foreach { r =>
+            r.asInstanceOf[Product2[Any, Any]]._2.asInstanceOf[ColumnarBatch].close()
+          }
+        }
+      } finally {
+        tc.markTaskCompleted(None)
+        netty0.release()
+        netty1.release()
+      }
+      assert(buf0.refCnt() === 0)
+      assert(buf1.refCnt() === 0)
     })
   }
 }
