@@ -140,6 +140,7 @@ class SpillablePartialFileHandle private (
         // Close the buffer if it was allocated before the failure so it isn't leaked.
         host.foreach(_.close())
         host = None
+        trackedCapacity = 0L
         spilledToDisk = true
     }
   }
@@ -240,6 +241,7 @@ class SpillablePartialFileHandle private (
           SpillFramework.removeFromHostStore(this)
           synchronized {
             host = Some(newBuffer)
+            trackedCapacity = newBuffer.capacity
           }
           currentBuffer.close()
           SpillFramework.stores.hostStore.trackNoSpill(this)

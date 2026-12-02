@@ -351,6 +351,8 @@ class OwnedRecordBufferSuite extends AnyFunSuite with BeforeAndAfterEach {
       }
       assert(!handle.isSpilled)
       assert(handle.getExpansionCount == 0)
+      assert(handle.approxSizeInBytes == 512L)
+      assert(SpillFramework.stores.hostStore.totalSize == 512L)
 
       withResource(new SegmentedHostOutputStream(512)) { s =>
         s.write(part2)
@@ -358,12 +360,15 @@ class OwnedRecordBufferSuite extends AnyFunSuite with BeforeAndAfterEach {
       }
       assert(!handle.isSpilled)
       assert(handle.getExpansionCount >= 1)
+      assert(handle.approxSizeInBytes >= (part1.length + part2.length).toLong)
+      assert(SpillFramework.stores.hostStore.totalSize == handle.approxSizeInBytes)
 
       withResource(new SegmentedHostOutputStream(512)) { s =>
         s.write(part3)
         withResource(s.takeBuffer())(handle.writeRecord)
       }
       assert(handle.isSpilled)
+      assert(SpillFramework.stores.hostStore.totalSize == 0L)
       handle.finishWrite()
 
       val actual = new Array[Byte](expected.length)
