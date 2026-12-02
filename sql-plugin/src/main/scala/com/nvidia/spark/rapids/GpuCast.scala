@@ -1721,6 +1721,17 @@ case class GpuCast(
 
   override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
 
+  override def withNewChildInternal(newChild: Expression): GpuCast = {
+    if (newChild eq child) {
+      this
+    } else {
+      val res = GpuCast(newChild, dataType, ansiMode, timeZoneId,
+        legacyCastComplexTypesToString, stringToDateAnsiModeEnabled)(origin)
+      res.copyTagsFrom(this)
+      res
+    }
+  }
+
   import GpuCast._
 
   private val options: CastOptions =
