@@ -32,8 +32,8 @@ import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
-import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{DirectKudoOutputStreams, MapOutputSegments,
+import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
+import com.nvidia.spark.rapids.{DirectKudoOutputStreams, HostAlloc, MapOutputSegments,
   MultithreadedShuffleBufferCatalog, RapidsConf, SlicedSerializedColumnVector}
 import com.nvidia.spark.rapids.spill.{SpillablePartialFileHandle, SpillFramework}
 import org.mockito.{Mock, MockitoAnnotations}
@@ -2069,5 +2069,99 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
     // Custom codec class name containing "zstd" must not be misidentified as Spark Zstd.
     checkCodec(compress = true, codec = Some("com.example.FakeZstdCodec"),
       expectedMode = "FallbackCodec", verifyDecode = false)
+  }
+
+  test("completed batch closes SlabPool before later batches finish so spill reclaims slabs") {
+    assume(PinnedMemoryPool.getTotalPoolSizeBytes == 0L &&
+      PageableMemoryPool.getTotalPoolSizeBytes == 0L,
+      "Requires uninitialized pinned/pageable pools so HostAlloc tracks native slab reclamation")
+
+    val batch0Finished = new CountDownLatch(1)
+    val releaseBatch1 = new CountDownLatch(1)
+    val writerIndex = new AtomicInteger(0)
+    val batch0HandleRef = new AtomicReference[SpillablePartialFileHandle](null)
+
+    val budgetBytes = 4L * 1024 * 1024
+    HostAlloc.initialize(budgetBytes)
+    try {
+      shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+        conf, blockManager, blockResolver) {
+        override def createMapOutputWriter(
+            shuffleId: Int,
+            mapTaskId: Long,
+            numPartitions: Int): ShuffleMapOutputWriter = {
+          val idx = writerIndex.getAndIncrement()
+          new RapidsLocalDiskShuffleMapOutputWriter(
+            shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+            override def finishWritePhase(): Unit = {
+              super.finishWritePhase()
+              if (idx == 0) {
+                batch0HandleRef.set(getPartialFileHandle().orNull)
+                batch0Finished.countDown()
+              }
+            }
+          }
+        }
+      }
+
+      val writer = createWriter()
+      val writeError = new AtomicReference[Throwable](null)
+      val writeThread = new Thread(() => {
+        try {
+          val gatedIter = new Iterator[(Int, ColumnarBatch)] {
+            private var emitted = 0
+            override def hasNext: Boolean = {
+              if (emitted == 2) {
+                assert(releaseBatch1.await(10, TimeUnit.SECONDS),
+                  "timed out waiting for batch 0 spill check")
+                false
+              } else {
+                true
+              }
+            }
+            override def next(): (Int, ColumnarBatch) = {
+              val cur = emitted
+              emitted += 1
+              if (cur == 0) {
+                (1, createTestBatch(1))
+              } else {
+                // Emitting partition 0 after partition 1 closes batch 0's input immediately, then
+                // the next hasNext pauses while batch 0 finishes and is spilled under test.
+                (0, createTestBatch(1))
+              }
+            }
+          }
+          writer.write(gatedIter)
+          writer.stop(true)
+        } catch {
+          case t: Throwable => writeError.set(t)
+        }
+      }, "slabpool-early-close-writer")
+      writeThread.setDaemon(true)
+
+      try {
+        writeThread.start()
+        assert(batch0Finished.await(10, TimeUnit.SECONDS),
+          "batch 0 did not finish while batch 1 was still open")
+        val handle0 = batch0HandleRef.get()
+        assert(handle0 != null && !handle0.isSpilled)
+
+        val ratioBeforeSpill = HostAlloc.getUsageRatio()
+        val spilled = handle0.spill()
+        assert(spilled >= 64 * 1024L, s"expected slab capacity to spill, got $spilled")
+        val ratioAfterSpill = HostAlloc.getUsageRatio()
+        // If batch 0's SlabPool were still open, its idle queue would retain a refCount on the
+        // partially filled 64 KiB slab and HostAlloc usage would not drop on handle0.spill().
+        assert(ratioBeforeSpill - ratioAfterSpill >= (64.0 * 1024.0) / budgetBytes - 1e-6,
+          s"expected at least 64 KiB reclaimed on batch 0 spill, " +
+            s"usage ratio before=$ratioBeforeSpill after=$ratioAfterSpill")
+      } finally {
+        releaseBatch1.countDown()
+        writeThread.join(10000)
+      }
+      assert(writeError.get() == null, s"writer failed: ${writeError.get()}")
+    } finally {
+      HostAlloc.initialize(-1L)
+    }
   }
 }

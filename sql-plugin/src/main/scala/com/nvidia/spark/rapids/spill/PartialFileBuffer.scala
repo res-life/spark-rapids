@@ -134,9 +134,7 @@ private[spill] final class OwnedRecordBuffer extends PartialFileBuffer {
       if (avail >= length) {
         0L
       } else {
-        val remaining = length - avail
-        val chunksNeeded = (remaining + DEFAULT_TAIL_SIZE - 1) / DEFAULT_TAIL_SIZE
-        chunksNeeded * DEFAULT_TAIL_SIZE.toLong
+        math.max(DEFAULT_TAIL_SIZE.toLong, length - avail)
       }
     }
   }
@@ -216,17 +214,29 @@ private[spill] final class OwnedRecordBuffer extends PartialFileBuffer {
 
   override def setBytes(offset: Long, bytes: Array[Byte], start: Int, length: Int): Unit = {
     require(offset == size)
-    var pos = start
-    var rem = length
-    while (rem > 0) {
-      val tail = ensureSharedTailSpace(math.min(rem, DEFAULT_TAIL_SIZE))
-      val avail = (tail.getLength - sharedTailPos).toInt
-      val amount = math.min(rem, avail)
-      tail.setBytes(sharedTailPos, bytes, pos, amount)
-      appendChunk(tail, sharedTailPos, amount)
-      sharedTailPos += amount
-      pos += amount
-      rem -= amount
+    if (length <= 0) return
+    val currentTail = sharedTail
+    val currentAvail =
+      if (currentTail == null) 0 else (currentTail.getLength - sharedTailPos).toInt
+    if (currentAvail >= length) {
+      currentTail.setBytes(sharedTailPos, bytes, start, length)
+      appendChunk(currentTail, sharedTailPos, length)
+      sharedTailPos += length
+    } else {
+      // Allocate the replacement tail before mutating any state so an allocation failure leaves
+      // `size` and `chunks` unchanged for SpillablePartialFileHandle's disk fallback.
+      val secondLen = length - currentAvail
+      val allocSize = math.max(DEFAULT_TAIL_SIZE, secondLen)
+      val nextTail = HostMemoryBuffer.allocate(allocSize, false)
+      adoptOrDropSlabRef(nextTail)
+      if (currentAvail > 0) {
+        currentTail.setBytes(sharedTailPos, bytes, start, currentAvail)
+        appendChunk(currentTail, sharedTailPos, currentAvail)
+      }
+      nextTail.setBytes(0, bytes, start + currentAvail, secondLen)
+      appendChunk(nextTail, 0, secondLen)
+      sharedTail = nextTail
+      sharedTailPos = secondLen
     }
   }
 

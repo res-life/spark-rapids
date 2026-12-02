@@ -322,6 +322,7 @@ public final class DirectKudoOutputStreams {
     private Lz4Scratch scratch;
     private int staged;
     private boolean finished;
+    private boolean failed;
 
     public Lz4(SegmentedHostOutputStream target, int blockSize) {
       this(target, blockSize, null);
@@ -339,12 +340,21 @@ public final class DirectKudoOutputStreams {
     @Override
     public void reserve(int capacity) {}
 
+    private void writeBlock(Lz4Scratch s, ByteBuffer src, int srcOff, int srcLen) {
+      try {
+        target.writeLz4Block(
+            src, srcOff, srcLen, FAST_LZ4, FAST_XXHASH32, compressionLevel, s.fallbackDst);
+      } catch (Throwable t) {
+        failed = true;
+        throw t;
+      }
+    }
+
     private void flushStaged() {
       if (staged > 0) {
-        target.writeLz4Block(
-            scratch.staging, 0, staged,
-            FAST_LZ4, FAST_XXHASH32, compressionLevel, scratch.fallbackDst);
+        int len = staged;
         staged = 0;
+        writeBlock(scratch, scratch.staging, 0, len);
       }
     }
 
@@ -402,9 +412,7 @@ public final class DirectKudoOutputStreams {
       }
       while (rem >= blockSize) {
         ByteBuffer srcSlice = srcBuf.asByteBuffer(srcPos, blockSize);
-        target.writeLz4Block(
-            srcSlice, 0, blockSize,
-            FAST_LZ4, FAST_XXHASH32, compressionLevel, scratch.fallbackDst);
+        writeBlock(scratch, srcSlice, 0, blockSize);
         srcPos += blockSize;
         rem -= blockSize;
       }
@@ -427,13 +435,17 @@ public final class DirectKudoOutputStreams {
         Lz4Scratch toRelease = scratch;
         scratch = null;
         try {
-          if (staged > 0) {
-            target.writeLz4Block(
-                toRelease.staging, 0, staged,
-                FAST_LZ4, FAST_XXHASH32, compressionLevel, toRelease.fallbackDst);
-            staged = 0;
+          if (!failed) {
+            if (staged > 0) {
+              int len = staged;
+              staged = 0;
+              writeBlock(toRelease, toRelease.staging, 0, len);
+            }
+            target.writeLz4Eof(compressionLevel, toRelease.fallbackDst);
           }
-          target.writeLz4Eof(compressionLevel, toRelease.fallbackDst);
+        } catch (Throwable t) {
+          failed = true;
+          throw t;
         } finally {
           if (pool != null) {
             pool.checkinLz4(toRelease);
@@ -578,18 +590,28 @@ public final class DirectKudoOutputStreams {
         finished = true;
         ZstdScratch toRelease = scratch;
         scratch = null;
+        Throwable primary = null;
         try {
           if (!failed) {
             flushStaged(toRelease, ZstdApi.DIRECTIVE_END, true);
           }
         } catch (Throwable t) {
           failed = true;
+          primary = t;
           throw t;
         } finally {
-          if (pool != null && !failed) {
-            pool.checkinZstd(toRelease);
-          } else {
-            toRelease.close();
+          try {
+            if (pool != null && !failed) {
+              pool.checkinZstd(toRelease);
+            } else {
+              toRelease.close();
+            }
+          } catch (Throwable releaseErr) {
+            if (primary != null) {
+              primary.addSuppressed(releaseErr);
+            } else {
+              throw releaseErr;
+            }
           }
         }
       }

@@ -716,12 +716,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       batchId: Int,
       writer: ShuffleMapOutputWriter): BatchState = {
 
-    writer match {
-      case rapids: RapidsLocalDiskShuffleMapOutputWriter =>
-        rapids.setRecordBufferMode()
-      case _ =>
-    }
-
     // Each partition has a queue of compressed record futures.
     // Each record has its own independent buffer for memory isolation.
     val partitionRecords = new ConcurrentHashMap[Int,
@@ -756,6 +750,20 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     if (alreadyAborted) {
       batch.cancelMerger()
       throw new IOException("Shuffle write aborted")
+    }
+    try {
+      writer match {
+        case rapids: RapidsLocalDiskShuffleMapOutputWriter =>
+          rapids.setRecordBufferMode()
+        case _ =>
+      }
+    } catch {
+      case e: IllegalStateException if aborted =>
+        batch.cancelMerger()
+        activeBatchesLock.synchronized {
+          activeBatches.remove(batch.batchId)
+        }
+        throw new IOException("Shuffle write aborted", e)
     }
     batch
   }
@@ -941,9 +949,11 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                         ShuffleBlockId(shuffleId, mapId, reducePartitionId),
                         buffer.nonClosingView())
                   }
-                  withResource(serializerInstance.serializeStream(encoded)) { serializer =>
-                    serializer.writeKey(key.asInstanceOf[Any])
-                    serializer.writeValue(value.asInstanceOf[Any])
+                  withResource(encoded) { enc =>
+                    withResource(serializerInstance.serializeStream(enc)) { serializer =>
+                      serializer.writeKey(key.asInstanceOf[Any])
+                      serializer.writeValue(value.asInstanceOf[Any])
+                    }
                   }
                 }
                 closeOnExcept(buffer.takeBuffer()) { owned =>

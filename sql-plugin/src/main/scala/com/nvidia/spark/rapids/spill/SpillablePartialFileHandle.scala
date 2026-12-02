@@ -370,10 +370,12 @@ class SpillablePartialFileHandle private (
    * Called when buffer expansion fails or capacity cannot grow further.
    */
   private def spillBufferToFileAndSwitch(buffer: PartialFileBuffer): Unit = {
-    withResource(new FileOutputStream(file)) { fos =>
-      buffer.writeTo(fos, writePosition)
-      if (syncWrites) {
-        fos.getChannel.force(true)
+    if (writePosition > 0) {
+      withResource(new FileOutputStream(file)) { fos =>
+        buffer.writeTo(fos, writePosition)
+        if (syncWrites) {
+          fos.getChannel.force(true)
+        }
       }
     }
 
@@ -384,7 +386,9 @@ class SpillablePartialFileHandle private (
       spilledToDisk = true
     }
     buffer.close()
-    spillCount += 1
+    if (writePosition > 0) {
+      spillCount += 1
+    }
 
     logDebug(s"Spilled buffer to ${file.getAbsolutePath} during write " +
       s"($writePosition bytes), continuing write to file")
@@ -611,9 +615,9 @@ class SpillablePartialFileHandle private (
     }
 
     def readFromFileChannel(): Int = {
-      ensureFileChannelOpen()
+      val ch = ensureFileChannelOpen()
       val buf = ByteBuffer.wrap(bytes, offset, actualLength)
-      fileChannel.get.read(buf, position)
+      ch.read(buf, position)
     }
 
     // FILE_ONLY mode or already spilled: read from file directly
@@ -667,12 +671,12 @@ class SpillablePartialFileHandle private (
     val actualLength = math.min(length, totalBytesWritten - position)
 
     def transferFromFile(): Long = {
-      ensureFileChannelOpen()
-      val ch = fileChannel.get
-      if (position >= ch.size()) {
+      val ch = ensureFileChannelOpen()
+      val written = ch.transferTo(position, actualLength, target)
+      if (written == 0L && position >= ch.size()) {
         -1L
       } else {
-        ch.transferTo(position, actualLength, target)
+        written
       }
     }
 
@@ -703,11 +707,13 @@ class SpillablePartialFileHandle private (
    * Ensure FileChannel is open for random access reading.
    * Thread-safe: uses synchronized to prevent duplicate channel creation.
    */
-  private def ensureFileChannelOpen(): Unit = synchronized {
-    if (fileChannel.isEmpty) {
+  private def ensureFileChannelOpen(): FileChannel = synchronized {
+    fileChannel.getOrElse {
       val raf = new RandomAccessFile(file, "r")
       randomAccessFile = Some(raf)
-      fileChannel = Some(raf.getChannel)
+      val ch = raf.getChannel
+      fileChannel = Some(ch)
+      ch
     }
   }
 

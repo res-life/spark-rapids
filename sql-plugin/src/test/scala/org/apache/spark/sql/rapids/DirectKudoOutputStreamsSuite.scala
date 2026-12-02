@@ -262,4 +262,57 @@ class DirectKudoOutputStreamsSuite extends AnyFunSuite {
     }
     assert(decodedAll.sameElements(payload1 ++ payload2))
   }
+
+  test("DirectKudoOutputStreams Lz4 and Zstd close cleanly on target failure without poisoning") {
+    val payload = Array.tabulate[Byte](40 * 1024)(i => (i % 23).toByte)
+    withResource(new DirectKudoOutputStreams.ScratchPool()) { scratchPool =>
+      // LZ4: closing target before flushing throws on write; close() skips tail/EOF without error.
+      val closedLz4Target = new SegmentedHostOutputStream(1024)
+      closedLz4Target.close()
+      val lz4 = new DirectKudoOutputStreams.Lz4(closedLz4Target, 32 * 1024, scratchPool)
+      assertThrows[IllegalStateException] {
+        lz4.write(payload, 0, payload.length)
+      }
+      lz4.close()
+
+      // Subsequent LZ4 stream using the same ScratchPool still compresses and decodes cleanly.
+      withResource(new SegmentedHostOutputStream(4096)) { target =>
+        withResource(new DirectKudoOutputStreams.Lz4(target, 32 * 1024, scratchPool)) { out =>
+          out.write(payload, 0, payload.length)
+        }
+        withResource(target.takeBuffer()) { owned =>
+          val decoded = withResource(
+              new LZ4BlockInputStream(new ByteArrayInputStream(toBytes(owned)))) { in =>
+            IOUtils.toByteArray(in)
+          }
+          assert(decoded.sameElements(payload))
+        }
+      }
+
+      if (DirectKudoOutputStreams.isZstdDirectSupported()) {
+        // Zstd: target failure during write marks stream failed so close() discards the context
+        // instead of returning a dirty ZstdCompressCtx to ScratchPool.
+        val closedZstdTarget = new SegmentedHostOutputStream(1024)
+        closedZstdTarget.close()
+        val zstd = new DirectKudoOutputStreams.Zstd(closedZstdTarget, 1, scratchPool)
+        assertThrows[IllegalStateException] {
+          zstd.write(payload, 0, payload.length)
+        }
+        zstd.close()
+
+        withResource(new SegmentedHostOutputStream(4096)) { target =>
+          withResource(new DirectKudoOutputStreams.Zstd(target, 1, scratchPool)) { out =>
+            out.write(payload, 0, payload.length)
+          }
+          withResource(target.takeBuffer()) { owned =>
+            val decoded = withResource(
+                new ZstdInputStream(new ByteArrayInputStream(toBytes(owned)))) { in =>
+              IOUtils.toByteArray(in)
+            }
+            assert(decoded.sameElements(payload))
+          }
+        }
+      }
+    }
+  }
 }

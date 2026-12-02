@@ -21,6 +21,7 @@ import java.nio.channels.{GatheringByteChannel, WritableByteChannel}
 import java.nio.file.Files
 import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 
+import ai.rapids.cudf.{PageableMemoryPool, PinnedMemoryPool}
 import com.nvidia.spark.rapids.{HostAlloc, RapidsConf, SegmentedHostOutputStream}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.scalatest.BeforeAndAfterEach
@@ -189,6 +190,9 @@ class OwnedRecordBufferSuite extends AnyFunSuite with BeforeAndAfterEach {
   }
 
   test("writeRecord spills when record falls back to heap segments under HostAlloc pressure") {
+    assume(PinnedMemoryPool.getTotalPoolSizeBytes == 0L &&
+      PageableMemoryPool.getTotalPoolSizeBytes == 0L,
+      "Requires uninitialized pinned/pageable pools so HostAlloc(0) triggers heap fallback")
     val file = Files.createTempFile("owned-heap-fallback", ".bin").toFile
     val nativePart = Array.tabulate[Byte](512)(i => (i * 3).toByte)
     val heapPart = Array.tabulate[Byte](512)(i => (i * 5 + 1).toByte)
@@ -324,6 +328,84 @@ class OwnedRecordBufferSuite extends AnyFunSuite with BeforeAndAfterEach {
       }
     } finally {
       pool.shutdownNow()
+    }
+    assert(!file.exists())
+  }
+
+  test("writeRecord into contiguous handle copies native slices, expands, and spills") {
+    val file = Files.createTempFile("contiguous-write-record", ".bin").toFile
+    val part1 = Array.tabulate[Byte](400)(i => (i * 3).toByte)
+    val part2 = Array.tabulate[Byte](1000)(i => (i * 5 + 2).toByte)
+    val part3 = Array.tabulate[Byte](1500)(i => (i * 11 + 7).toByte)
+    val expected = part1 ++ part2 ++ part3
+
+    withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+        initialCapacity = 512L,
+        maxBufferSize = 2048L,
+        memoryThreshold = 1.0,
+        spillFile = file,
+        retainRecords = false)) { handle =>
+      withResource(new SegmentedHostOutputStream(256)) { s =>
+        s.write(part1)
+        withResource(s.takeBuffer())(handle.writeRecord)
+      }
+      assert(!handle.isSpilled)
+      assert(handle.getExpansionCount == 0)
+
+      withResource(new SegmentedHostOutputStream(512)) { s =>
+        s.write(part2)
+        withResource(s.takeBuffer())(handle.writeRecord)
+      }
+      assert(!handle.isSpilled)
+      assert(handle.getExpansionCount >= 1)
+
+      withResource(new SegmentedHostOutputStream(512)) { s =>
+        s.write(part3)
+        withResource(s.takeBuffer())(handle.writeRecord)
+      }
+      assert(handle.isSpilled)
+      handle.finishWrite()
+
+      val actual = new Array[Byte](expected.length)
+      assert(handle.readAt(0, actual, 0, actual.length) == actual.length)
+      assert(actual.sameElements(expected))
+    }
+    assert(!file.exists())
+  }
+
+  test("raw write exceeding shared tail spills cleanly on allocation failure without duplicating") {
+    assume(PinnedMemoryPool.getTotalPoolSizeBytes == 0L &&
+      PageableMemoryPool.getTotalPoolSizeBytes == 0L,
+      "Requires uninitialized pinned/pageable pools so HostAlloc enforces the tight budget")
+    val file = Files.createTempFile("owned-tail-alloc-fail", ".bin").toFile
+    val prefix = Array.tabulate[Byte](100)(i => (i + 1).toByte)
+    val large = Array.tabulate[Byte](100 * 1024)(i => ((i * 13) & 0xff).toByte)
+    val expected = prefix ++ large
+
+    HostAlloc.initialize(64L * 1024L)
+    try {
+      withResource(SpillablePartialFileHandle.createMemoryWithSpill(
+          initialCapacity = 1024L,
+          maxBufferSize = 4L * 1024 * 1024,
+          memoryThreshold = 1.0,
+          spillFile = file,
+          retainRecords = true)) { handle =>
+        // Allocates the initial 64 KiB sharedTail, exhausting the 64 KiB HostAlloc budget.
+        handle.write(prefix, 0, prefix.length)
+        assert(!handle.isSpilled)
+
+        // Writing 100 KiB needs a second tail slab; HostAlloc rejects the allocation before
+        // OwnedRecordBuffer mutates `size`, so fallback spills `prefix` cleanly and writes `large`.
+        handle.write(large, 0, large.length)
+        assert(handle.isSpilled)
+        handle.finishWrite()
+
+        val actual = new Array[Byte](expected.length)
+        assert(handle.readAt(0, actual, 0, actual.length) == actual.length)
+        assert(actual.sameElements(expected))
+      }
+    } finally {
+      HostAlloc.initialize(-1L)
     }
     assert(!file.exists())
   }
