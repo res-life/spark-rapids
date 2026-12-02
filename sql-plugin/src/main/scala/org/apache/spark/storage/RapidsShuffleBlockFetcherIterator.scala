@@ -37,6 +37,7 @@ import org.apache.spark.{MapOutputTracker, SparkEnv, TaskContext}
 import org.apache.spark.MapOutputTracker.SHUFFLE_PUSH_MAP_ID
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{config, Logging}
+import org.apache.spark.io.CompressionCodec
 import org.apache.spark.network.buffer.{FileSegmentManagedBuffer, ManagedBuffer}
 import org.apache.spark.network.shuffle._
 import org.apache.spark.network.shuffle.checksum.{Cause, ShuffleChecksumHelper}
@@ -1740,15 +1741,32 @@ object RapidsShuffleBlockFetcherIterator {
       1)
   }
 
-  private def detectDirectLz4(serializerManager: SerializerManager): Boolean = {
+  private def detectDirectLz4(
+      serializerManager: SerializerManager,
+      sparkEnv: SparkEnv): Boolean = {
     try {
-      if (serializerManager == null) {
+      if (serializerManager == null || serializerManager.encryptionEnabled) {
+        false
+      } else if (sparkEnv != null && serializerManager.eq(sparkEnv.serializerManager) &&
+          (!sparkEnv.conf.get(config.SHUFFLE_COMPRESS) ||
+            CompressionCodec.getShortName(
+              sparkEnv.conf.get(config.IO_COMPRESSION_CODEC)) != "lz4")) {
+        // Fast path: avoid allocating a probe codec stream (e.g. ZstdInputStream) when Spark's
+        // configured shuffle codec is known not to be LZ4.
         false
       } else {
         val dummy = new InputStream {
           override def read(): Int = -1
         }
-        if (!serializerManager.wrapForEncryption(dummy).eq(dummy)) {
+        val encWrapped = serializerManager.wrapForEncryption(dummy)
+        if (encWrapped == null || !encWrapped.eq(dummy)) {
+          if (encWrapped != null) {
+            try {
+              encWrapped.close()
+            } catch {
+              case _: Throwable =>
+            }
+          }
           false
         } else {
           val wrapped = serializerManager.wrapStream(ShuffleBlockId(0, 0L, 0), dummy)
@@ -1783,7 +1801,8 @@ object RapidsShuffleBlockFetcherIterator {
     val detectCorrupt = sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT)
     // Require detectCorrupt so lazy FileSegmentManagedBuffer opens still convert IOException into
     // FetchFailedException via DirectRapidsBufferReleasingInputStream.
-    val useDirectLz4 = isMultiThreaded && detectCorrupt && detectDirectLz4(serializerManager)
+    val useDirectLz4 =
+      isMultiThreaded && detectCorrupt && detectDirectLz4(serializerManager, sparkEnv)
     // In multithreaded mode, avoid synchronous main-thread 16 MiB copyStreamUpTo decompression;
     // detectCorrupt remains enabled so RapidsBufferReleasingInputStream still catches corruption.
     val detectCorruptUseExtraMemory = if (isMultiThreaded) {

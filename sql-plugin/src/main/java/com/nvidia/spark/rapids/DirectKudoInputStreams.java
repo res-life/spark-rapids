@@ -144,7 +144,7 @@ public final class DirectKudoInputStreams {
           }
           skipped[skippedCount++] = slab;
         } else {
-          slab.buf.close();
+          closeQuietly(slab.buf);
         }
       }
 
@@ -190,7 +190,7 @@ public final class DirectKudoInputStreams {
 
     private void checkin(Slab slab) {
       if (closed || (slab.cap - slab.pos) < MIN_REUSE) {
-        slab.buf.close();
+        closeQuietly(slab.buf);
         return;
       }
       if (idleCount.incrementAndGet() <= MAX_IDLE_SLABS) {
@@ -200,7 +200,7 @@ public final class DirectKudoInputStreams {
         }
       } else {
         idleCount.decrementAndGet();
-        slab.buf.close();
+        closeQuietly(slab.buf);
       }
     }
 

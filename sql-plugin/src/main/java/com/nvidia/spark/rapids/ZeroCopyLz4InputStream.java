@@ -481,6 +481,10 @@ public final class ZeroCopyLz4InputStream extends InputStream
         status = parseHeaderFromBytes();
       }
       if (status == HDR_OK) {
+        int payloadBytes = (blkMethod == METHOD_RAW) ? blkOrigLen : blkCompLen;
+        if (remainingSourceBytes() < payloadBytes) {
+          throw new EOFException("Stream ended prematurely");
+        }
         return true;
       }
     }
