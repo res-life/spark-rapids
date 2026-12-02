@@ -230,7 +230,8 @@ public final class DirectKudoInputStreams {
     if (in == null) {
       throw new NullPointerException("in is null");
     }
-    if (length < 0 || dstOffset < 0 || dstOffset + length > dst.getLength()) {
+    if (length < 0 || dstOffset < 0 || dstOffset > dst.getLength()
+        || length > dst.getLength() - dstOffset) {
       throw new IndexOutOfBoundsException(
           "Invalid copy range: dstOffset=" + dstOffset + ", length=" + length +
           ", dstLength=" + dst.getLength());

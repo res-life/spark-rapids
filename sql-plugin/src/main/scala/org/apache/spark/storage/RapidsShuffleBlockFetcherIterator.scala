@@ -811,56 +811,6 @@ final class RapidsShuffleBlockFetcherIterator(
             throwFetchFailedException(blockId, mapIndex, address, new IOException(msg))
           }
 
-          def handleStreamWrapIOException(
-              e: IOException,
-              checkedStream: CheckedInputStream): Unit = {
-            // When shuffle checksum is enabled, for a block that is corrupted twice,
-            // we'd calculate the checksum of the block by consuming the remaining data
-            // in the buf. So, we should release the buf later.
-            if (!(checksumEnabled && corruptedBlocks.contains(blockId))) {
-              buf.release()
-            }
-
-            if (blockId.isShuffleChunk) {
-              // TODO (SPARK-36284): Add shuffle checksum support for push-based shuffle
-              // Retrying a corrupt block may result again in a corrupt block. For shuffle
-              // chunks, we opt to fallback on the original shuffle blocks that belong to that
-              // corrupt shuffle chunk immediately instead of retrying to fetch the corrupt
-              // chunk. This also makes the code simpler because the chunkMeta corresponding to
-              // a shuffle chunk is always removed from chunksMetaMap whenever a shuffle chunk
-              // gets processed. If we try to re-fetch a corrupt shuffle chunk, then it has to
-              // be added back to the chunksMetaMap.
-              pushBasedFetchHelper.initiateFallbackFetchForPushMergedBlock(blockId, address)
-              // Set result to null to trigger another iteration of the while loop.
-              result = null
-            } else if (buf.isInstanceOf[FileSegmentManagedBuffer]) {
-              throwFetchFailedException(blockId, mapIndex, address, e)
-            } else if (corruptedBlocks.contains(blockId)) {
-              // It's the second time this block is detected corrupted
-              if (checksumEnabled) {
-                // Diagnose the cause of data corruption if shuffle checksum is enabled
-                val diagnosisResponse = if (checkedStream != null) {
-                  diagnoseCorruption(checkedStream, address, blockId)
-                } else {
-                  diagnoseCorruptionFromBuffer(buf, address, blockId)
-                }
-                buf.release()
-                logError(diagnosisResponse)
-                throwFetchFailedException(
-                  blockId, mapIndex, address, e, Some(diagnosisResponse))
-              } else {
-                throwFetchFailedException(blockId, mapIndex, address, e)
-              }
-            } else {
-              // It's the first time this block is detected corrupted
-              logWarning(s"got an corrupted block $blockId from $address, fetch again", e)
-              corruptedBlocks += blockId
-              fetchRequests += FetchRequest(
-                address, Array(FetchBlockInfo(blockId, size, mapIndex)))
-              result = null
-            }
-          }
-
           if (useDirectLz4 && !blockId.isShuffleChunk &&
               DirectKudoInputStreams.supportsDirectBuffer(buf)) {
             try {
@@ -868,7 +818,9 @@ final class RapidsShuffleBlockFetcherIterator(
               streamCompressedOrEncrypted = true
             } catch {
               case e: IOException =>
-                handleStreamWrapIOException(e, null)
+                if (handleStreamWrapIOException(blockId, mapIndex, address, size, buf, e, null)) {
+                  result = null
+                }
             }
           } else {
             val in = try {
@@ -916,7 +868,10 @@ final class RapidsShuffleBlockFetcherIterator(
                 }
               } catch {
                 case e: IOException =>
-                  handleStreamWrapIOException(e, checkedIn)
+                  if (handleStreamWrapIOException(
+                      blockId, mapIndex, address, size, buf, e, checkedIn)) {
+                    result = null
+                  }
               } finally {
                 if (blockId.isShuffleChunk) {
                   pushBasedFetchHelper.removeChunk(blockId.asInstanceOf[ShuffleBlockChunkId])
@@ -1134,6 +1089,61 @@ final class RapidsShuffleBlockFetcherIterator(
         diagnosisResponse
       case unexpected: BlockId =>
         throw new IllegalArgumentException(s"Unexpected type of BlockId, $unexpected")
+    }
+  }
+
+  private def handleStreamWrapIOException(
+      blockId: BlockId,
+      mapIndex: Int,
+      address: BlockManagerId,
+      size: Long,
+      buf: ManagedBuffer,
+      e: IOException,
+      checkedStream: CheckedInputStream): Boolean = {
+    // When shuffle checksum is enabled, for a block that is corrupted twice,
+    // we'd calculate the checksum of the block by consuming the remaining data
+    // in the buf. So, we should release the buf later.
+    if (!(checksumEnabled && corruptedBlocks.contains(blockId))) {
+      buf.release()
+    }
+
+    if (blockId.isShuffleChunk) {
+      // TODO (SPARK-36284): Add shuffle checksum support for push-based shuffle
+      // Retrying a corrupt block may result again in a corrupt block. For shuffle
+      // chunks, we opt to fallback on the original shuffle blocks that belong to that
+      // corrupt shuffle chunk immediately instead of retrying to fetch the corrupt
+      // chunk. This also makes the code simpler because the chunkMeta corresponding to
+      // a shuffle chunk is always removed from chunksMetaMap whenever a shuffle chunk
+      // gets processed. If we try to re-fetch a corrupt shuffle chunk, then it has to
+      // be added back to the chunksMetaMap.
+      pushBasedFetchHelper.initiateFallbackFetchForPushMergedBlock(blockId, address)
+      // Signal caller to clear result and trigger another iteration of the while loop.
+      true
+    } else if (buf.isInstanceOf[FileSegmentManagedBuffer]) {
+      throwFetchFailedException(blockId, mapIndex, address, e)
+    } else if (corruptedBlocks.contains(blockId)) {
+      // It's the second time this block is detected corrupted
+      if (checksumEnabled) {
+        // Diagnose the cause of data corruption if shuffle checksum is enabled
+        val diagnosisResponse = if (checkedStream != null) {
+          diagnoseCorruption(checkedStream, address, blockId)
+        } else {
+          diagnoseCorruptionFromBuffer(buf, address, blockId)
+        }
+        buf.release()
+        logError(diagnosisResponse)
+        throwFetchFailedException(
+          blockId, mapIndex, address, e, Some(diagnosisResponse))
+      } else {
+        throwFetchFailedException(blockId, mapIndex, address, e)
+      }
+    } else {
+      // It's the first time this block is detected corrupted
+      logWarning(s"got an corrupted block $blockId from $address, fetch again", e)
+      corruptedBlocks += blockId
+      fetchRequests += FetchRequest(
+        address, Array(FetchBlockInfo(blockId, size, mapIndex)))
+      true
     }
   }
 
@@ -1770,7 +1780,10 @@ object RapidsShuffleBlockFetcherIterator {
       fetchContinuousBlocksInBatch: Boolean,
       numReaderThreads: Int): RapidsShuffleBlockFetcherIterator = {
     val isMultiThreaded = numReaderThreads > 1
-    val useDirectLz4 = isMultiThreaded && detectDirectLz4(serializerManager)
+    val detectCorrupt = sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT)
+    // Require detectCorrupt so lazy FileSegmentManagedBuffer opens still convert IOException into
+    // FetchFailedException via DirectRapidsBufferReleasingInputStream.
+    val useDirectLz4 = isMultiThreaded && detectCorrupt && detectDirectLz4(serializerManager)
     // In multithreaded mode, avoid synchronous main-thread 16 MiB copyStreamUpTo decompression;
     // detectCorrupt remains enabled so RapidsBufferReleasingInputStream still catches corruption.
     val detectCorruptUseExtraMemory = if (isMultiThreaded) {
@@ -1791,7 +1804,7 @@ object RapidsShuffleBlockFetcherIterator {
       sparkEnv.conf.get(config.REDUCER_MAX_BLOCKS_IN_FLIGHT_PER_ADDRESS),
       sparkEnv.conf.get(config.MAX_REMOTE_BLOCK_SIZE_FETCH_TO_MEM),
       sparkEnv.conf.get(config.SHUFFLE_MAX_ATTEMPTS_ON_NETTY_OOM),
-      sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT),
+      detectCorrupt,
       detectCorruptUseExtraMemory,
       sparkEnv.conf.get(config.SHUFFLE_CHECKSUM_ENABLED),
       sparkEnv.conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM),

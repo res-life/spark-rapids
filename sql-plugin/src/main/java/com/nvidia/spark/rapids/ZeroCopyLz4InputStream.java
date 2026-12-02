@@ -281,9 +281,21 @@ public final class ZeroCopyLz4InputStream extends InputStream
   private void ensureFileOpened() throws IOException {
     if (pendingFileSeg != null) {
       FileSegmentManagedBuffer fsb = pendingFileSeg;
+      FileChannel fc = FileChannel.open(fsb.getFile().toPath(), StandardOpenOption.READ);
+      ByteBuffer fb;
+      try {
+        fb = borrowFileBuf();
+      } catch (Throwable t) {
+        try {
+          fc.close();
+        } catch (Throwable sup) {
+          t.addSuppressed(sup);
+        }
+        throw t;
+      }
+      this.fileChannel = fc;
+      this.fileBuf = fb;
       pendingFileSeg = null;
-      this.fileChannel = FileChannel.open(fsb.getFile().toPath(), StandardOpenOption.READ);
-      this.fileBuf = borrowFileBuf();
     }
   }
 
@@ -655,7 +667,8 @@ public final class ZeroCopyLz4InputStream extends InputStream
     if (dst == null) {
       throw new NullPointerException("dst is null");
     }
-    if (dstOffset < 0 || len < 0 || dstOffset + len > dst.getLength()) {
+    if (dstOffset < 0 || len < 0 || dstOffset > dst.getLength()
+        || len > dst.getLength() - dstOffset) {
       throw new IndexOutOfBoundsException(
           "Invalid destination range: dstOffset=" + dstOffset + ", len=" + len +
           ", dstLength=" + dst.getLength());

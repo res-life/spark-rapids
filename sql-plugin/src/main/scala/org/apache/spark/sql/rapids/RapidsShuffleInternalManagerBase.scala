@@ -1405,7 +1405,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     private var nextRecord: (Any, Any) = null
 
     private val fallbackIter: Iterator[(Any, Any)] with AutoCloseable =
-      if (numReaderThreads == 1) {
+      if (numReaderThreads <= 1) {
         // this is the non-optimized case, where we add metrics to capture the blocked
         // time and the deserialization time as part of the shuffle read time.
         new Iterator[(Any, Any)]() with AutoCloseable {
@@ -1606,7 +1606,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           pendingBlocks.poll()
           runBlockDecode(pb.deserStream, pb.batchIter, pb.inputStream, pb.nextBatchSize,
             forceFirstBatch = false, isNewBlock = false)
-        } else if (queued.isEmpty && inFlightBlocks.get() == 0) {
+        } else if (inFlightBlocks.get() == 0 && queued.isEmpty) {
           // Force forward progress even if a single batch exceeds maxBytesInFlight.
           limiterAcquireFailCount.foreach(_ += 1)
           pendingBlocks.poll()
@@ -1622,7 +1622,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             fetcherIterator.hasNext &&
             openBlocks.get() < maxInFlightBlocks &&
             inFlightBlocks.get() < maxInFlightBlocks &&
-            (fetcherIterator.resultCount > 0 || (queued.isEmpty && inFlightBlocks.get() == 0))) {
+            (fetcherIterator.resultCount > 0 || (inFlightBlocks.get() == 0 && queued.isEmpty))) {
           val readBlockedStart = System.nanoTime()
           val (_, inputStream) = fetcherIterator.next()
           val ioWaitThisBlock = System.nanoTime() - readBlockedStart
@@ -1637,8 +1637,10 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       var exhausted = false
       while (nextRecord == null && !exhausted && !closed.get()) {
         drainPendingAndFetched()
-        if (queued.isEmpty && pendingBlocks.isEmpty &&
-            inFlightBlocks.get() == 0 && !fetcherIterator.hasNext) {
+        // Check inFlightBlocks before queued.isEmpty so any item offered by a worker prior to
+        // decrementing inFlightBlocks is guaranteed to be visible here.
+        if (inFlightBlocks.get() == 0 && queued.isEmpty &&
+            pendingBlocks.isEmpty && !fetcherIterator.hasNext) {
           closeShuffleReadRange()
           if (readerSlabPool != null) {
             readerSlabPool.close()
@@ -1721,8 +1723,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         if (exhausted) {
           closeShuffleReadRange()
         }
-      } else if (queued.isEmpty && pendingBlocks.isEmpty &&
-          inFlightBlocks.get() == 0 && !fetcherIterator.hasNext) {
+      } else if (inFlightBlocks.get() == 0 && queued.isEmpty &&
+          pendingBlocks.isEmpty && !fetcherIterator.hasNext) {
         closeShuffleReadRange()
         if (readerSlabPool != null) {
           readerSlabPool.close()

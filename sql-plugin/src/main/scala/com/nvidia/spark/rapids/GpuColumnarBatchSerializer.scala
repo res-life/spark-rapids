@@ -28,7 +28,7 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.KudoSerializedTableColumn.SER_CHECK_SCHEMA
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
-import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRetryBlock, withRetryNoSplit, SizeProvider}
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRetryNoSplit, SizeProvider}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.jni.{CpuRetryOOM, CpuSplitAndRetryOOM}
 import com.nvidia.spark.rapids.jni.kudo.{KudoSerializer, KudoTableHeader, WriteInput}
@@ -393,7 +393,7 @@ object PoolAwareSerializerInstance {
   def createReaderSlabPool(): DirectKudoInputStreams.ReaderSlabPool = {
     new DirectKudoInputStreams.ReaderSlabPool((size: Int) => {
       if (DefaultHostMemoryAllocator.get().isInstanceOf[HostAlloc]) {
-        withRetryBlock {
+        withRetryNoSplit[HostMemoryBuffer] {
           try {
             HostAlloc.tryAlloc(size, preferPinned = false).orNull
           } catch {
