@@ -490,7 +490,7 @@ class SpillablePartialFileHandle private (
       while (writeInProgress) {
         wait()
       }
-      if (writeFinished) {
+      if (writeFinished || closed || closeRequested) {
         return
       }
 
@@ -512,11 +512,30 @@ class SpillablePartialFileHandle private (
     }
 
     // Close streams outside lock (IO operations can be slow)
+    var failure: Throwable = null
     bos.foreach { s =>
-      s.flush()
-      s.close()
+      try {
+        s.flush()
+      } catch {
+        case t: Throwable => failure = SpillFramework.addFailure(failure, t)
+      } finally {
+        try {
+          s.close()
+        } catch {
+          case t: Throwable => failure = SpillFramework.addFailure(failure, t)
+        }
+      }
     }
-    fos.foreach(_.close())
+    fos.foreach { s =>
+      try {
+        s.close()
+      } catch {
+        case t: Throwable => failure = SpillFramework.addFailure(failure, t)
+      }
+    }
+    if (failure != null) {
+      throw failure
+    }
   }
 
   /**

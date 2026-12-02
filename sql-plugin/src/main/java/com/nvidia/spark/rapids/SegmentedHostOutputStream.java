@@ -511,30 +511,39 @@ public final class SegmentedHostOutputStream extends OutputStream {
     while (!finished) {
       SlabPool.ActiveSlab slab = writableSlab(1);
       int avail = slab.capacity - slab.pos;
+      int srcRemBefore = src.remaining();
+      int written;
       if (slab.isNative()) {
         ByteBuffer dst = ((HostMemoryBuffer) slab.backing).asByteBuffer(slab.pos, avail);
         finished = step.compress(dst, src);
-        int written = dst.position();
+        written = dst.position();
         slab.pos += written;
         count += written;
-        if (!endOfStream && !src.hasRemaining()) {
-          finished = true;
-        }
       } else {
         ByteBuffer scratch = heapScratch.duplicate();
         scratch.clear();
         int cap = Math.min(avail, scratch.capacity());
         scratch.limit(cap);
         finished = step.compress(scratch, src);
-        int written = scratch.position();
+        written = scratch.position();
         if (written > 0) {
           scratch.flip();
           scratch.get((byte[]) slab.backing, slab.pos, written);
           slab.pos += written;
           count += written;
         }
-        if (!endOfStream && !src.hasRemaining()) {
-          finished = true;
+      }
+      if (!endOfStream && !src.hasRemaining()) {
+        finished = true;
+      }
+      if (!finished && written == 0 && src.remaining() == srcRemBefore) {
+        if (slab.pos > 0) {
+          // Current slab tail is too small for the compressor to make progress; retire it and
+          // retry on a fresh slab.
+          sealCurrentSlice(false);
+        } else {
+          throw new IllegalStateException(
+              "Direct compressor made no progress into a fresh slab of " + avail + " bytes");
         }
       }
     }

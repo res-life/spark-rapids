@@ -1980,7 +1980,22 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       codec.foreach(c => testConf.set("spark.io.compression.codec", c))
 
       val encKey = if (encrypt) Some(Array.fill[Byte](16)(1.toByte)) else None
-      val realSm = new SerializerManager(new TestColumnarBatchSerializer(), testConf, encKey)
+      val probeClosed = new AtomicBoolean(false)
+      val realSm = new SerializerManager(new TestColumnarBatchSerializer(), testConf, encKey) {
+        override def wrapForEncryption(s: OutputStream): OutputStream = {
+          val wrapped = super.wrapForEncryption(s)
+          if (wrapped eq s) {
+            wrapped
+          } else {
+            new FilterOutputStream(wrapped) {
+              override def close(): Unit = {
+                probeClosed.set(true)
+                super.close()
+              }
+            }
+          }
+        }
+      }
       val testBm = mock[BlockManager](RETURNS_SMART_NULLS)
       when(testBm.shuffleServerId).thenReturn(BlockManagerId("0", "localhost", 12345))
       when(testBm.serializerManager).thenReturn(realSm)
@@ -2005,6 +2020,9 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
         testBm, shuffleHandle, 0L, testConf, testMetrics, 1024 * 1024, testComponents,
         numWriterThreads)
       assert(writer.directCodecModeName === expectedMode)
+      if (encrypt) {
+        assert(probeClosed.get(), "encryption probe stream must be closed during directCodecMode")
+      }
 
       if (verifyDecode) {
         // Encrypted streams prepend a per-stream IV and cannot be concatenated; keep multi-record

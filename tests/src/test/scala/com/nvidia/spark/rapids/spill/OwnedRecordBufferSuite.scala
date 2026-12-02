@@ -409,4 +409,34 @@ class OwnedRecordBufferSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
     assert(!file.exists())
   }
+
+  test("finishWrite after closeRequest is a no-op and does not register in hostStore") {
+    val file = Files.createTempFile("owned-finish-after-close", ".bin").toFile
+    val payload = Array.tabulate[Byte](2048)(i => (i * 3).toByte)
+    val handle = SpillablePartialFileHandle.createMemoryWithSpill(
+      initialCapacity = 1024L,
+      maxBufferSize = 4L * 1024 * 1024,
+      memoryThreshold = 1.0,
+      spillFile = file,
+      retainRecords = true)
+    try {
+      withResource(new SegmentedHostOutputStream(2048)) { s =>
+        s.write(payload)
+        withResource(s.takeBuffer())(handle.writeRecord)
+      }
+      // Hold a read lease so close() sets closeRequested without freeing host immediately.
+      handle.acquireRead()
+      try {
+        handle.close()
+        handle.finishWrite()
+        assert(!handle.spillable)
+        assert(SpillFramework.stores.hostStore.numHandles == 0)
+      } finally {
+        handle.releaseRead()
+      }
+    } finally {
+      handle.close()
+    }
+    assert(!file.exists())
+  }
 }

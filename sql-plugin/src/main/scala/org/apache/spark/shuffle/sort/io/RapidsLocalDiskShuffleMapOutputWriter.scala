@@ -122,7 +122,10 @@ class RapidsLocalDiskShuffleMapOutputWriter(
    *
    * This method must be called before any partition writer is requested.
    */
-  def setForceFileOnlyMode(): Unit = {
+  def setForceFileOnlyMode(): Unit = synchronized {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
     if (storageInitAttempted) {
       throw new IllegalStateException(
         "Cannot set force file-only mode after storage has been initialized. " +

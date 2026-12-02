@@ -323,31 +323,43 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     }
     try {
       val sm = blockManager.serializerManager
-      if (sm == null || (sm.wrapForEncryption(sentinel) ne sentinel)) {
+      if (sm == null) {
         FallbackCodec
       } else {
-        val wrapped = sm.wrapStream(ShuffleBlockId(shuffleId, mapId, 0), sentinel)
-        if (wrapped eq sentinel) {
-          DirectUncompressed
-        } else {
-          try {
-            if (wrapped != null &&
-                wrapped.isInstanceOf[net.jpountz.lz4.LZ4BlockOutputStream]) {
-              DirectLz4(sparkConf.get(config.IO_COMPRESSION_LZ4_BLOCKSIZE).toInt)
-            } else if (wrapped != null &&
-                DirectKudoOutputStreams.isZstdDirectSupported &&
-                sparkConf.get(config.SHUFFLE_COMPRESS) &&
-                isSparkZstdCodec(wrapped)) {
-              DirectZstd(sparkConf.get(config.IO_COMPRESSION_ZSTD_LEVEL))
-            } else {
-              FallbackCodec
+        val encrypted = sm.wrapForEncryption(sentinel)
+        if (encrypted ne sentinel) {
+          if (encrypted != null) {
+            try {
+              encrypted.close()
+            } catch {
+              case _: Throwable =>
             }
-          } finally {
-            if (wrapped != null && (wrapped ne sentinel)) {
-              try {
-                wrapped.close()
-              } catch {
-                case _: Throwable =>
+          }
+          FallbackCodec
+        } else {
+          val wrapped = sm.wrapStream(ShuffleBlockId(shuffleId, mapId, 0), sentinel)
+          if (wrapped eq sentinel) {
+            DirectUncompressed
+          } else {
+            try {
+              if (wrapped != null &&
+                  wrapped.isInstanceOf[net.jpountz.lz4.LZ4BlockOutputStream]) {
+                DirectLz4(sparkConf.get(config.IO_COMPRESSION_LZ4_BLOCKSIZE).toInt)
+              } else if (wrapped != null &&
+                  DirectKudoOutputStreams.isZstdDirectSupported &&
+                  sparkConf.get(config.SHUFFLE_COMPRESS) &&
+                  isSparkZstdCodec(wrapped)) {
+                DirectZstd(sparkConf.get(config.IO_COMPRESSION_ZSTD_LEVEL))
+              } else {
+                FallbackCodec
+              }
+            } finally {
+              if (wrapped != null && (wrapped ne sentinel)) {
+                try {
+                  wrapped.close()
+                } catch {
+                  case _: Throwable =>
+                }
               }
             }
           }
