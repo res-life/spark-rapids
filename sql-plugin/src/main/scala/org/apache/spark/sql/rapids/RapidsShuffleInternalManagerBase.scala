@@ -1009,7 +1009,14 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             }
           }
         }
-        val future = RapidsShuffleInternalManagerBase.queueWriteTask(compressionTask)
+        val future = try {
+          RapidsShuffleInternalManagerBase.queueWriteTask(compressionTask)
+        } catch {
+          case t: Throwable =>
+            // Release cb and quota via done() if queueing fails before enqueueing in recordQueue.
+            compressionTask.cancel(false)
+            throw t
+        }
 
         currentBatch.maxPartitionIdQueued.synchronized {
           recordQueue.add(future)

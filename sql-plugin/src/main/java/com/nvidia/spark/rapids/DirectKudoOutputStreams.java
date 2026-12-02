@@ -20,6 +20,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 import ai.rapids.cudf.HostMemoryBuffer;
@@ -163,10 +164,17 @@ public final class DirectKudoOutputStreams {
   }
 
   static final class ZstdScratch implements AutoCloseable {
-    final AutoCloseable ctx = ZstdApi.createCtx();
-    final ByteBuffer staging = ByteBuffer.allocateDirect(16 * 1024);
-    final ByteBuffer heapOut = ByteBuffer.allocateDirect(16 * 1024);
+    final ByteBuffer staging;
+    final ByteBuffer heapOut;
+    final AutoCloseable ctx;
     private boolean closed;
+
+    ZstdScratch() {
+      // Allocate direct staging buffers before native ZSTD_CCtx so OOM cannot leak ctx.
+      this.staging = ByteBuffer.allocateDirect(16 * 1024);
+      this.heapOut = ByteBuffer.allocateDirect(16 * 1024);
+      this.ctx = ZstdApi.createCtx();
+    }
 
     @Override
     public void close() {
@@ -178,6 +186,20 @@ public final class DirectKudoOutputStreams {
           throw propagate(e);
         }
       }
+    }
+  }
+
+  private static void checkByteRange(byte[] b, int off, int len) {
+    Objects.requireNonNull(b, "b");
+    if (off < 0 || len < 0 || off > b.length - len) {
+      throw new IndexOutOfBoundsException();
+    }
+  }
+
+  private static void checkHostRange(HostMemoryBuffer srcBuf, long offset, int length) {
+    Objects.requireNonNull(srcBuf, "srcBuf");
+    if (offset < 0 || length < 0 || offset > srcBuf.getLength() - length) {
+      throw new IndexOutOfBoundsException();
     }
   }
 
@@ -299,6 +321,7 @@ public final class DirectKudoOutputStreams {
       if (closed) {
         throw new IllegalStateException("Stream is closed");
       }
+      checkHostRange(srcBuf, offset, length);
       if (length > 0) {
         target.writeFromHostBuffer(srcBuf, offset, length);
       }
@@ -374,6 +397,7 @@ public final class DirectKudoOutputStreams {
       if (finished) {
         throw new IllegalStateException("Stream is closed");
       }
+      checkByteRange(b, off, len);
       int pos = off;
       int rem = len;
       while (rem > 0) {
@@ -395,6 +419,7 @@ public final class DirectKudoOutputStreams {
       if (finished) {
         throw new IllegalStateException("Stream is closed");
       }
+      checkHostRange(srcBuf, offset, length);
       long srcPos = offset;
       int rem = length;
       if (staged > 0 && rem > 0) {
@@ -530,6 +555,7 @@ public final class DirectKudoOutputStreams {
       if (finished) {
         throw new IllegalStateException("Stream is closed");
       }
+      checkByteRange(b, off, len);
       int pos = off;
       int rem = len;
       int cap = scratch.staging.capacity();
@@ -552,6 +578,7 @@ public final class DirectKudoOutputStreams {
       if (finished) {
         throw new IllegalStateException("Stream is closed");
       }
+      checkHostRange(srcBuf, offset, length);
       if (length == 0) {
         return;
       }

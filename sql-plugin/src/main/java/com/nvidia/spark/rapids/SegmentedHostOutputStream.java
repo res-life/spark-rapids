@@ -21,7 +21,6 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.GatheringByteChannel;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -150,7 +149,9 @@ public final class SegmentedHostOutputStream extends OutputStream {
       if (slab == null) {
         return;
       }
-      if (closed || (slab.capacity - slab.pos) < MIN_REUSE_REMAINING) {
+      // Never recycle heap-fallback slabs into idle so transient HostAlloc pressure does not
+      // poison subsequent records with hasHeapSegments=true after native memory frees up.
+      if (closed || !slab.isNative() || (slab.capacity - slab.pos) < MIN_REUSE_REMAINING) {
         releaseBacking(slab.backing);
         return;
       }
@@ -254,14 +255,16 @@ public final class SegmentedHostOutputStream extends OutputStream {
   }
 
   private void sealCurrentSlice(boolean returnToPool) {
-    if (currentSlab == null) {
+    SlabPool.ActiveSlab slab = currentSlab;
+    if (slab == null) {
       return;
     }
-    int sliceLen = currentSlab.pos - currentSliceStart;
+    int start = currentSliceStart;
+    int sliceLen = slab.pos - start;
     if (sliceLen > 0) {
       boolean incremented = false;
-      if (currentSlab.isNative()) {
-        HostMemoryBuffer hmb = (HostMemoryBuffer) currentSlab.backing;
+      if (slab.isNative()) {
+        HostMemoryBuffer hmb = (HostMemoryBuffer) slab.backing;
         if (slabPool != null) {
           hmb.incRefCount();
           incremented = true;
@@ -270,33 +273,37 @@ public final class SegmentedHostOutputStream extends OutputStream {
         hasHeapSlices = true;
       }
       try {
-        slices.add(new Slice(currentSlab.backing, currentSliceStart, sliceLen));
+        slices.add(new Slice(slab.backing, start, sliceLen));
       } catch (Throwable t) {
         if (incremented) {
-          ((HostMemoryBuffer) currentSlab.backing).close();
+          ((HostMemoryBuffer) slab.backing).close();
         }
         throw t;
       }
+      // Clear active slab fields before releasing/checking in so a pool failure cannot cause
+      // close() to roll back pos and re-checkin an already-committed slice.
+      currentSlab = null;
+      currentSliceStart = 0;
       if (slabPool != null) {
         if (returnToPool) {
-          slabPool.checkin(currentSlab);
+          slabPool.checkin(slab);
         } else {
-          slabPool.retire(currentSlab);
+          slabPool.retire(slab);
         }
       }
     } else {
+      currentSlab = null;
+      currentSliceStart = 0;
       if (slabPool != null) {
         if (returnToPool) {
-          slabPool.checkin(currentSlab);
+          slabPool.checkin(slab);
         } else {
-          slabPool.retire(currentSlab);
+          slabPool.retire(slab);
         }
       } else {
-        SlabPool.releaseBacking(currentSlab.backing);
+        SlabPool.releaseBacking(slab.backing);
       }
     }
-    currentSlab = null;
-    currentSliceStart = 0;
   }
 
   private SlabPool.ActiveSlab writableSlab(int minBytes) {
@@ -610,20 +617,38 @@ public final class SegmentedHostOutputStream extends OutputStream {
 
   @Override
   public void close() {
-    if (currentSlab != null) {
-      if (slabPool != null) {
-        currentSlab.pos = currentSliceStart;
-        slabPool.checkin(currentSlab);
-      } else {
-        SlabPool.releaseBacking(currentSlab.backing);
+    Throwable failure = null;
+    SlabPool.ActiveSlab slab = currentSlab;
+    int sliceStart = currentSliceStart;
+    currentSlab = null;
+    currentSliceStart = 0;
+    if (slab != null) {
+      try {
+        if (slabPool != null) {
+          slab.pos = sliceStart;
+          slabPool.checkin(slab);
+        } else {
+          SlabPool.releaseBacking(slab.backing);
+        }
+      } catch (RuntimeException | Error e) {
+        failure = e;
       }
-      currentSlab = null;
-      currentSliceStart = 0;
     }
     if (slices != null) {
       List<Slice> toClose = slices;
       slices = null;
-      closeSlices(toClose);
+      try {
+        closeSlices(toClose);
+      } catch (RuntimeException | Error e) {
+        if (failure == null) {
+          failure = e;
+        } else if (failure != e) {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure != null) {
+      throw propagate(failure);
     }
   }
 
@@ -680,36 +705,6 @@ public final class SegmentedHostOutputStream extends OutputStream {
       return slices;
     }
 
-    public synchronized void read(long offset, byte[] target, int start, int length) {
-      requireOpen();
-      Objects.requireNonNull(target, "target");
-      if (start < 0 || length < 0 || start > target.length - length ||
-          offset < 0 || offset > count - length) {
-        throw new IndexOutOfBoundsException();
-      }
-      long skipped = 0;
-      int i = 0;
-      while (i < slices.size() && skipped + slices.get(i).length <= offset) {
-        skipped += slices.get(i).length;
-        i++;
-      }
-      long pos = offset - skipped;
-      while (length > 0) {
-        Slice s = slices.get(i);
-        int inSlice = (int) pos;
-        int size = Math.min(length, s.length - inSlice);
-        if (s.isNative()) {
-          s.hostBuffer().getBytes(target, start, s.offset + inSlice, size);
-        } else {
-          System.arraycopy(s.heapBytes(), s.offset + inSlice, target, start, size);
-        }
-        start += size;
-        length -= size;
-        pos = 0;
-        i++;
-      }
-    }
-
     public synchronized void writeTo(OutputStream out) throws IOException {
       requireOpen();
       if (out instanceof FileOutputStream) {
@@ -736,6 +731,7 @@ public final class SegmentedHostOutputStream extends OutputStream {
       }
     }
 
+    /** Write all slices to a blocking GatheringByteChannel (e.g. FileChannel). */
     public synchronized void writeToChannel(GatheringByteChannel channel) throws IOException {
       requireOpen();
       if (slices.isEmpty()) {
@@ -753,24 +749,7 @@ public final class SegmentedHostOutputStream extends OutputStream {
       writeBatch(channel, batch, used);
     }
 
-    public static void writeTo(GatheringByteChannel channel, Iterator<OwnedBuffer> records)
-        throws IOException {
-      ByteBuffer[] batch = new ByteBuffer[MAX_GATHER_BUFFERS];
-      int used = 0;
-      while (records.hasNext()) {
-        OwnedBuffer record = records.next();
-        record.requireOpen();
-        for (Slice s : record.slices) {
-          batch[used++] = s.asByteBuffer();
-          if (used == batch.length) {
-            writeBatch(channel, batch, used);
-            used = 0;
-          }
-        }
-      }
-      writeBatch(channel, batch, used);
-    }
-
+    /** Drain `batch[0..used)` to a blocking GatheringByteChannel (e.g. FileChannel). */
     public static void writeBatch(GatheringByteChannel channel, ByteBuffer[] batch, int used)
         throws IOException {
       int first = 0;

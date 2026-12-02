@@ -2143,6 +2143,14 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
         writeThread.start()
         assert(batch0Finished.await(10, TimeUnit.SECONDS),
           "batch 0 did not finish while batch 1 was still open")
+        // Wait until batch 1's queued record has also finished compressing and writing so no
+        // concurrent slab allocation overlaps with the HostAlloc usage measurement below.
+        val quietDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (writer.getBytesInFlight > 0L && System.nanoTime() < quietDeadline) {
+          Thread.sleep(5)
+        }
+        assert(writer.getBytesInFlight == 0L,
+          s"expected in-flight work to settle before spill, got ${writer.getBytesInFlight}")
         val handle0 = batch0HandleRef.get()
         assert(handle0 != null && !handle0.isSpilled)
 

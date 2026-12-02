@@ -21,9 +21,9 @@ import java.nio.channels.GatheringByteChannel
 
 import scala.util.Random
 
-import ai.rapids.cudf.HostMemoryBuffer
+import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
 import com.github.luben.zstd.ZstdInputStream
-import com.nvidia.spark.rapids.{DirectKudoOutputStreams, SegmentedHostOutputStream}
+import com.nvidia.spark.rapids.{DirectKudoOutputStreams, HostAlloc, SegmentedHostOutputStream}
 import com.nvidia.spark.rapids.Arm.withResource
 import net.jpountz.lz4.LZ4BlockInputStream
 import org.apache.commons.io.IOUtils
@@ -310,6 +310,69 @@ class DirectKudoOutputStreamsSuite extends AnyFunSuite {
               IOUtils.toByteArray(in)
             }
             assert(decoded.sameElements(payload))
+          }
+        }
+      }
+    }
+  }
+
+  test("SlabPool does not recycle heap-fallback slabs into subsequent native records") {
+    assume(PinnedMemoryPool.getTotalPoolSizeBytes == 0L &&
+      PageableMemoryPool.getTotalPoolSizeBytes == 0L,
+      "Requires uninitialized pinned/pageable pools so HostAlloc(0) triggers heap fallback")
+    val payloadA = Array.tabulate[Byte](2048)(i => (i * 5).toByte)
+    val payloadB = Array.tabulate[Byte](2048)(i => (i * 9 + 1).toByte)
+
+    try {
+      withResource(new SegmentedHostOutputStream.SlabPool()) { pool =>
+        HostAlloc.initialize(0L)
+        val recA = withResource(new SegmentedHostOutputStream(pool)) { s =>
+          s.write(payloadA)
+          s.takeBuffer()
+        }
+        withResource(recA) { a =>
+          assert(a.hasHeapSegments)
+          assert(toBytes(a).sameElements(payloadA))
+        }
+
+        // Restore native memory headroom; the next record must get a native slab rather than
+        // reusing the leftover heap-fallback slab from recA.
+        HostAlloc.initialize(-1L)
+        val recB = withResource(new SegmentedHostOutputStream(pool)) { s =>
+          s.write(payloadB)
+          s.takeBuffer()
+        }
+        withResource(recB) { b =>
+          assert(!b.hasHeapSegments)
+          assert(toBytes(b).sameElements(payloadB))
+        }
+      }
+    } finally {
+      HostAlloc.initialize(-1L)
+    }
+  }
+
+  test("DirectKudoOutputStreams validates byte array and HostMemoryBuffer write bounds") {
+    withResource(HostMemoryBuffer.allocate(16, false)) { src =>
+      withResource(new SegmentedHostOutputStream(64)) { target =>
+        val streams = Seq(
+          new DirectKudoOutputStreams.Uncompressed(target),
+          new DirectKudoOutputStreams.Lz4(target, 1024)) ++
+          (if (DirectKudoOutputStreams.isZstdDirectSupported()) {
+            Seq(new DirectKudoOutputStreams.Zstd(target, 1))
+          } else {
+            Seq.empty
+          })
+        for (out <- streams) {
+          withResource(out) { s =>
+            assertThrows[NullPointerException](s.write(null.asInstanceOf[Array[Byte]], 0, 0))
+            assertThrows[IndexOutOfBoundsException](s.write(new Array[Byte](4), -1, 1))
+            assertThrows[IndexOutOfBoundsException](s.write(new Array[Byte](4), 0, -1))
+            assertThrows[IndexOutOfBoundsException](s.write(new Array[Byte](4), 2, 3))
+            assertThrows[NullPointerException](s.write(null.asInstanceOf[HostMemoryBuffer], 0L, 0))
+            assertThrows[IndexOutOfBoundsException](s.write(src, -1L, 1))
+            assertThrows[IndexOutOfBoundsException](s.write(src, 0L, -1))
+            assertThrows[IndexOutOfBoundsException](s.write(src, 10L, 8))
           }
         }
       }
