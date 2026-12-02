@@ -21,7 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.WritableByteChannel
 import java.util.Optional
 
-import com.nvidia.spark.rapids.{HostAlloc, RapidsConf}
+import com.nvidia.spark.rapids.{HostAlloc, RapidsConf, SegmentedHostOutputStream}
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
 
 import org.apache.spark.SparkConf
@@ -64,6 +64,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   @volatile private var partialFileHandle: Option[SpillablePartialFileHandle] = None
   private var storageInitAttempted: Boolean = false
   private var forceFileOnly: Boolean = false
+  private var retainRecords: Boolean = false
   @volatile private var aborted: Boolean = false
   // Guarded by this writer's monitor so abort() waits for an in-flight commit without holding
   // the writer monitor across handle/blockResolver calls.
@@ -121,7 +122,10 @@ class RapidsLocalDiskShuffleMapOutputWriter(
    *
    * This method must be called before any partition writer is requested.
    */
-  def setForceFileOnlyMode(): Unit = {
+  def setForceFileOnlyMode(): Unit = synchronized {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
     if (storageInitAttempted) {
       throw new IllegalStateException(
         "Cannot set force file-only mode after storage has been initialized. " +
@@ -129,6 +133,18 @@ class RapidsLocalDiskShuffleMapOutputWriter(
           "Call setForceFileOnlyMode() before requesting any partition writers.")
     }
     forceFileOnly = true
+  }
+
+  /** Take ownership of serialized host segments for in-memory partial output. */
+  def setRecordBufferMode(): Unit = synchronized {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
+    if (storageInitAttempted) {
+      throw new IllegalStateException("Cannot change record storage after initialization")
+    }
+    // Final merge and explicit file-only output still use the existing file path.
+    retainRecords = true
   }
 
   // Try to initialize storage on first partition write
@@ -148,7 +164,6 @@ class RapidsLocalDiskShuffleMapOutputWriter(
           outputTempFile, syncWrites)
         partialFileHandle = Some(handle)
       } else if (HostAlloc.isUsageBelowThreshold(memoryThreshold)) {
-        // Memory sufficient: use MEMORY_WITH_SPILL mode with predictive sizing
         try {
           val handle = SpillablePartialFileHandle.createMemoryWithSpill(
             initialCapacity = initialBufferSize,
@@ -157,11 +172,11 @@ class RapidsLocalDiskShuffleMapOutputWriter(
             spillFile = outputTempFile,
             priority = Long.MinValue,
             syncWrites = syncWrites,
-            capacityHintProvider = Some(capacityHintProvider))
+            capacityHintProvider = Some(capacityHintProvider),
+            retainRecords = retainRecords)
           partialFileHandle = Some(handle)
           logDebug(s"Using memory-with-spill mode for shuffle $shuffleId map $mapId " +
-            s"with predictive sizing (initial=${initialBufferSize / 1024 / 1024}MB, " +
-            s"max=${maxBufferSize / 1024 / 1024}MB, numPartitions=$numPartitions)")
+            s"(retainRecords=$retainRecords)")
         } catch {
           case e: Exception =>
             logWarning(s"Failed to create memory buffer, " +
@@ -334,11 +349,29 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   }
 
   // Unified stream writer using SpillablePartialFileHandle
-  private class PartitionWriterStream(partitionId: Int) extends OutputStream {
+  private class PartitionWriterStream(partitionId: Int)
+      extends OutputStream with SegmentedHostOutputStream.Sink
+      with SegmentedHostOutputStream.TransferSink {
     private var count = 0L
     private var isClosed = false
 
     def getCount(): Long = count
+
+    override def writeRecord(record: SegmentedHostOutputStream.OwnedBuffer): Unit = {
+      verifyNotClosed()
+      val length = record.getCount
+      currentPartialFileHandle().writeRecord(record)
+      count += length
+    }
+
+    override def transferFrom(
+        handle: SpillablePartialFileHandle,
+        offset: Long,
+        length: Long): Unit = {
+      verifyNotClosed()
+      currentPartialFileHandle().writeFrom(handle, offset, length)
+      count += length
+    }
 
     override def write(b: Int): Unit = {
       verifyNotClosed()

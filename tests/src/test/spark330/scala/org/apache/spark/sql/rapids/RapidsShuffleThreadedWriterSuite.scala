@@ -32,9 +32,9 @@ import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
-import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{MapOutputSegments, MultithreadedShuffleBufferCatalog, RapidsConf,
-  SlicedSerializedColumnVector}
+import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
+import com.nvidia.spark.rapids.{DirectKudoOutputStreams, HostAlloc, MapOutputSegments,
+  MultithreadedShuffleBufferCatalog, RapidsConf, SlicedSerializedColumnVector}
 import com.nvidia.spark.rapids.spill.{SpillablePartialFileHandle, SpillFramework}
 import org.mockito.{Mock, MockitoAnnotations}
 import org.mockito.Answers.RETURNS_SMART_NULLS
@@ -1965,5 +1965,231 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       "abort() ran concurrently with an in-flight merger write")
     assert(abortCount.get() == 1, s"expected writer to be aborted once, got ${abortCount.get()}")
     assert(writer.getBytesInFlight == 0L)
+  }
+
+  test("directCodecMode selects DirectUncompressed, DirectLz4, DirectZstd, and FallbackCodec") {
+    def checkCodec(
+        compress: Boolean,
+        codec: Option[String],
+        expectedMode: String,
+        verifyDecode: Boolean = true,
+        encrypt: Boolean = false): Unit = {
+      val testConf = conf.clone()
+        .set("spark.shuffle.compress", compress.toString)
+        .set("spark.io.encryption.enabled", encrypt.toString)
+      codec.foreach(c => testConf.set("spark.io.compression.codec", c))
+
+      val encKey = if (encrypt) Some(Array.fill[Byte](16)(1.toByte)) else None
+      val probeClosed = new AtomicBoolean(false)
+      val realSm = new SerializerManager(new TestColumnarBatchSerializer(), testConf, encKey) {
+        override def wrapForEncryption(s: OutputStream): OutputStream = {
+          val wrapped = super.wrapForEncryption(s)
+          if (wrapped eq s) {
+            wrapped
+          } else {
+            new FilterOutputStream(wrapped) {
+              override def close(): Unit = {
+                probeClosed.set(true)
+                super.close()
+              }
+            }
+          }
+        }
+      }
+      val testBm = mock[BlockManager](RETURNS_SMART_NULLS)
+      when(testBm.shuffleServerId).thenReturn(BlockManagerId("0", "localhost", 12345))
+      when(testBm.serializerManager).thenReturn(realSm)
+
+      val testOutFile = new File(tempDir, s"codec-${UUID.randomUUID()}.data")
+      val testResolver = mock[IndexShuffleBlockResolver](RETURNS_SMART_NULLS)
+      when(testResolver.getDataFile(anyInt(), anyLong())).thenReturn(testOutFile)
+      when(testResolver.writeMetadataFileAndCommit(
+        anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]()))
+        .thenAnswer(invocation => {
+          val tmpFile = invocation.getArgument[File](4)
+          if (tmpFile != null && tmpFile.exists()) {
+            if (testOutFile.exists()) testOutFile.delete()
+            assert(tmpFile.renameTo(testOutFile))
+          }
+        })
+      val testComponents = new RapidsLocalDiskShuffleExecutorComponents(
+        testConf, testBm, testResolver)
+      val testMetrics = new ThreadSafeShuffleWriteMetricsReporter(
+        new ShuffleWriteMetrics())
+      val writer = new RapidsShuffleThreadedWriter[Int, ColumnarBatch](
+        testBm, shuffleHandle, 0L, testConf, testMetrics, 1024 * 1024, testComponents,
+        numWriterThreads)
+      assert(writer.directCodecModeName === expectedMode)
+      if (encrypt) {
+        assert(probeClosed.get(), "encryption probe stream must be closed during directCodecMode")
+      }
+
+      if (verifyDecode) {
+        // Encrypted streams prepend a per-stream IV and cannot be concatenated; keep multi-record
+        // concatenation for unencrypted codecs to verify concatenated frames per partition.
+        val (inputParts, expectedKeys) = if (encrypt) {
+          (Seq(0, 1, 2), Seq(0 -> Seq(0), 1 -> Seq(1), 2 -> Seq(2)))
+        } else {
+          (Seq(0, 0, 2, 1, 0), Seq(0 -> Seq(0, 0, 0), 1 -> Seq(1), 2 -> Seq(2)))
+        }
+        writer.write(createTestRecords(inputParts.iterator))
+        writer.stop(true)
+        val lengths = writer.getPartitionLengths
+        assert(lengths.sum === testOutFile.length())
+        assert(lengths(0) > 0 && lengths(1) > 0 && lengths(2) > 0)
+
+        val rawBytes = java.nio.file.Files.readAllBytes(testOutFile.toPath)
+        var offset = 0
+        for ((partId, wantKeys) <- expectedKeys) {
+          val partLen = lengths(partId).toInt
+          val partBytes = java.util.Arrays.copyOfRange(rawBytes, offset, offset + partLen)
+          offset += partLen
+          val decodedIn = realSm.wrapStream(
+            ShuffleBlockId(0, 0L, partId), new ByteArrayInputStream(partBytes))
+          val din = new DataInputStream(decodedIn)
+          val keys = ArrayBuffer[Int]()
+          try {
+            while (true) {
+              val k = try {
+                din.readInt()
+              } catch {
+                case _: EOFException => -1
+              }
+              if (k == -1) {
+                throw new EOFException()
+              }
+              keys += k
+              val numCols = din.readInt()
+              (0 until numCols).foreach { _ =>
+                val sz = din.readInt()
+                val skip = new Array[Byte](sz)
+                din.readFully(skip)
+              }
+            }
+          } catch {
+            case _: EOFException => // normal end of stream
+          } finally {
+            din.close()
+          }
+          assert(keys.toSeq === wantKeys, s"Decoded keys mismatch for $expectedMode part $partId")
+        }
+      }
+    }
+
+    checkCodec(compress = false, codec = None, expectedMode = "DirectUncompressed")
+    checkCodec(compress = true, codec = Some("lz4"), expectedMode = "DirectLz4")
+    val expectedZstdMode =
+      if (DirectKudoOutputStreams.isZstdDirectSupported) "DirectZstd" else "FallbackCodec"
+    checkCodec(compress = true, codec = Some("zstd"), expectedMode = expectedZstdMode)
+    checkCodec(compress = true, codec = Some("snappy"), expectedMode = "FallbackCodec")
+    checkCodec(compress = true, codec = Some("lz4"), expectedMode = "FallbackCodec",
+      encrypt = true)
+    // Custom codec class names must not be misidentified as Spark built-in LZ4 or Zstd.
+    checkCodec(compress = true, codec = Some("com.example.FakeZstdCodec"),
+      expectedMode = "FallbackCodec", verifyDecode = false)
+    checkCodec(compress = true, codec = Some("com.example.FakeLz4Codec"),
+      expectedMode = "FallbackCodec", verifyDecode = false)
+  }
+
+  test("completed batch closes SlabPool before later batches finish so spill reclaims slabs") {
+    assume(PinnedMemoryPool.getTotalPoolSizeBytes == 0L &&
+      PageableMemoryPool.getTotalPoolSizeBytes == 0L,
+      "Requires uninitialized pinned/pageable pools so HostAlloc tracks native slab reclamation")
+
+    val batch0Finished = new CountDownLatch(1)
+    val releaseBatch1 = new CountDownLatch(1)
+    val writerIndex = new AtomicInteger(0)
+    val batch0HandleRef = new AtomicReference[SpillablePartialFileHandle](null)
+
+    val budgetBytes = 4L * 1024 * 1024
+    HostAlloc.initialize(budgetBytes)
+    try {
+      shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
+        conf, blockManager, blockResolver) {
+        override def createMapOutputWriter(
+            shuffleId: Int,
+            mapTaskId: Long,
+            numPartitions: Int): ShuffleMapOutputWriter = {
+          val idx = writerIndex.getAndIncrement()
+          new RapidsLocalDiskShuffleMapOutputWriter(
+            shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+            override def finishWritePhase(): Unit = {
+              super.finishWritePhase()
+              if (idx == 0) {
+                batch0HandleRef.set(getPartialFileHandle().orNull)
+                batch0Finished.countDown()
+              }
+            }
+          }
+        }
+      }
+
+      val writer = createWriter()
+      val writeError = new AtomicReference[Throwable](null)
+      val writeThread = new Thread(() => {
+        try {
+          val gatedIter = new Iterator[(Int, ColumnarBatch)] {
+            private var emitted = 0
+            override def hasNext: Boolean = {
+              if (emitted == 2) {
+                assert(releaseBatch1.await(10, TimeUnit.SECONDS),
+                  "timed out waiting for batch 0 spill check")
+                false
+              } else {
+                true
+              }
+            }
+            override def next(): (Int, ColumnarBatch) = {
+              val cur = emitted
+              emitted += 1
+              if (cur == 0) {
+                (1, createTestBatch(1))
+              } else {
+                // Emitting partition 0 after partition 1 closes batch 0's input immediately, then
+                // the next hasNext pauses while batch 0 finishes and is spilled under test.
+                (0, createTestBatch(1))
+              }
+            }
+          }
+          writer.write(gatedIter)
+          writer.stop(true)
+        } catch {
+          case t: Throwable => writeError.set(t)
+        }
+      }, "slabpool-early-close-writer")
+      writeThread.setDaemon(true)
+
+      try {
+        writeThread.start()
+        assert(batch0Finished.await(10, TimeUnit.SECONDS),
+          "batch 0 did not finish while batch 1 was still open")
+        // Wait until batch 1's queued record has also finished compressing and writing so no
+        // concurrent slab allocation overlaps with the HostAlloc usage measurement below.
+        val quietDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (writer.getBytesInFlight > 0L && System.nanoTime() < quietDeadline) {
+          Thread.sleep(5)
+        }
+        assert(writer.getBytesInFlight == 0L,
+          s"expected in-flight work to settle before spill, got ${writer.getBytesInFlight}")
+        val handle0 = batch0HandleRef.get()
+        assert(handle0 != null && !handle0.isSpilled)
+
+        val ratioBeforeSpill = HostAlloc.getUsageRatio()
+        val spilled = handle0.spill()
+        assert(spilled >= 64 * 1024L, s"expected slab capacity to spill, got $spilled")
+        val ratioAfterSpill = HostAlloc.getUsageRatio()
+        // If batch 0's SlabPool were still open, its idle queue would retain a refCount on the
+        // partially filled 64 KiB slab and HostAlloc usage would not drop on handle0.spill().
+        assert(ratioBeforeSpill - ratioAfterSpill >= (64.0 * 1024.0) / budgetBytes - 1e-6,
+          s"expected at least 64 KiB reclaimed on batch 0 spill, " +
+            s"usage ratio before=$ratioBeforeSpill after=$ratioAfterSpill")
+      } finally {
+        releaseBatch1.countDown()
+        writeThread.join(10000)
+      }
+      assert(writeError.get() == null, s"writer failed: ${writeError.get()}")
+    } finally {
+      HostAlloc.initialize(-1L)
+    }
   }
 }
