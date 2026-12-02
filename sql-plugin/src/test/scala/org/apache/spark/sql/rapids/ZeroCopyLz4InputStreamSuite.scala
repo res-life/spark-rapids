@@ -207,11 +207,18 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
         slices += pool.trySlice(384 * 1024)
         assert(allocCount.get() == 1)
 
-        // Larger 256 KiB request allocates slab #2 but must keep slab #1 available.
+        // Larger 256 KiB request allocates slab #2 (1792 KiB remaining) and retains slab #1.
         slices += pool.trySlice(256 * 1024)
         assert(allocCount.get() == 2)
 
-        // Subsequent 64 KiB request should fit into an existing slab without a 3rd allocation.
+        // Exhaust slab #2 completely (3 * 512 KiB + 256 KiB = 1792 KiB) so only slab #1 remains.
+        slices += pool.trySlice(512 * 1024)
+        slices += pool.trySlice(512 * 1024)
+        slices += pool.trySlice(512 * 1024)
+        slices += pool.trySlice(256 * 1024)
+        assert(allocCount.get() == 2)
+
+        // Subsequent 64 KiB request must hit retained slab #1 without allocating slab #3.
         slices += pool.trySlice(64 * 1024)
         assert(allocCount.get() == 2)
       } finally {
@@ -261,6 +268,9 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
           intercept[IndexOutOfBoundsException] {
             in.readFullyIntoHostBuffer(dst, dst.getLength, 1)
           }
+          intercept[IndexOutOfBoundsException] {
+            in.readFullyIntoHostBuffer(dst, Long.MaxValue, 1)
+          }
         }
         assert(out.sameElements(payload))
         assert(in.read(new Array[Byte](8), 0, 0) == 0)
@@ -286,6 +296,10 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
       intercept[IndexOutOfBoundsException] {
         DirectKudoInputStreams.copyFromStreamPooled(
           dst, 12L, new ByteArrayInputStream(new Array[Byte](8)), 8)
+      }
+      intercept[IndexOutOfBoundsException] {
+        DirectKudoInputStreams.copyFromStreamPooled(
+          dst, Long.MaxValue, new ByteArrayInputStream(new Array[Byte](8)), 1)
       }
     }
   }
@@ -385,5 +399,15 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
       managed.release()
     }
     assert(heapBuf.refCnt() == 0)
+  }
+
+  test("failed lazy FileChannel open keeps throwing IOException on subsequent reads") {
+    val tmp = Files.createTempFile("zc-lz4-missing", ".bin").toFile
+    assert(tmp.delete())
+    val seg = new FileSegmentManagedBuffer(null, tmp, 0L, 64L)
+    withResource(new ZeroCopyLz4InputStream(seg)) { in =>
+      intercept[IOException](in.read())
+      intercept[IOException](in.read())
+    }
   }
 }

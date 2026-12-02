@@ -777,4 +777,141 @@ class RapidsShuffleThreadedReaderSuite
         "Expected stalledByInputStream metric to record direct HostBufferReadable read time")
     })
   }
+
+  test("detectCorrupt=false preserves FetchFailedException for missing local file block") {
+    val testConf = new SparkConf(false)
+    SparkSessionHolder.withSparkSession(testConf, _ => {
+      val reduceId = 11
+      val shuffleId = 45
+      val localBlockManagerId = BlockManagerId("test-client", "test-client", 1)
+      val tmpFile = Files.createTempFile("rapids-missing-lz4", ".data").toFile
+      assert(tmpFile.delete())
+
+      val fileSeg = new FileSegmentManagedBuffer(null, tmpFile, 0L, 64L)
+      val blockManager = mock(classOf[BlockManager])
+      when(blockManager.blockManagerId).thenReturn(localBlockManagerId)
+      val blockId = ShuffleBlockId(shuffleId, 0, reduceId)
+      when(blockManager.getLocalBlockData(meq(blockId))).thenReturn(fileSeg)
+
+      val noDetectConf = new SparkConf(false)
+        .set(config.SHUFFLE_DETECT_CORRUPT, false)
+        .set(config.SHUFFLE_CHECKSUM_ENABLED, false)
+      val env = mock(classOf[SparkEnv])
+      when(env.conf).thenReturn(noDetectConf)
+
+      val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
+        Array.empty, RapidsConf.ShuffleKudoMode.CPU, true, false)
+      val lz4SerMgr = new SerializerManager(
+        serializer,
+        new SparkConf()
+          .set(config.SHUFFLE_COMPRESS, true)
+          .set(config.IO_COMPRESSION_CODEC, "lz4"))
+
+      val tc = TaskContext.empty()
+      try {
+        val iter = RapidsShuffleBlockFetcherIterator.makeThreadedIterator(
+          tc, blockManager, env,
+          Seq((localBlockManagerId, Seq((blockId, 64L, 0)))).iterator,
+          lz4SerMgr, tc.taskMetrics.createTempShuffleReadMetrics(),
+          fetchContinuousBlocksInBatch = false, numReaderThreads = 2)
+        intercept[FetchFailedException] {
+          iter.next()
+        }
+      } finally {
+        tc.markTaskCompleted(None)
+      }
+    })
+  }
+
+  test("zero-byte batches advance under tiny limiter and numReaderThreads=0 uses fallback") {
+    runShuffleRead(numReaderThreads = 2, maxBytesInFlight = 1, useNonEmptyBatches = false)
+    runShuffleRead(numReaderThreads = 0, maxBytesInFlight = 1024, useNonEmptyBatches = false)
+  }
+
+  test("error in later block does not leak prior batch returned from next()") {
+    val testConf = new SparkConf(false)
+    SparkSessionHolder.withSparkSession(testConf, _ => {
+      val numReaderThreads = 2
+      RapidsShuffleInternalManagerBase.startThreadPoolIfNeeded(0, numReaderThreads)
+
+      val reduceId = 12
+      val shuffleId = 46
+      val numMaps = 2
+      val serializer = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
+        Array(IntegerType), RapidsConf.ShuffleKudoMode.CPU, true, false)
+
+      val goodOut = new ByteArrayOutputStream()
+      val serStream = serializer.newInstance().serializeStream(goodOut)
+      val hostCol = new RapidsHostColumnVector(IntegerType, HostColumnVector.fromInts(42, 43))
+      withResource(new ColumnarBatch(Array(hostCol), 2)) { batch =>
+        serStream.writeKey(0)
+        serStream.writeValue(batch)
+      }
+      serStream.close()
+      val goodBytes = goodOut.toByteArray
+
+      val blockManager = mock(classOf[BlockManager])
+      val localBlockManagerId = BlockManagerId("test-client", "test-client", 1)
+      when(blockManager.blockManagerId).thenReturn(localBlockManagerId)
+
+      val goodBuf = new RecordingManagedBuffer(
+        new NioManagedBuffer(ByteBuffer.wrap(goodBytes)), injectError = false)
+      val badBuf = new RecordingManagedBuffer(
+        new NioManagedBuffer(ByteBuffer.wrap(goodBytes)), injectError = true)
+      when(blockManager.getLocalBlockData(meq(ShuffleBlockId(shuffleId, 0, reduceId))))
+        .thenReturn(goodBuf)
+      when(blockManager.getLocalBlockData(meq(ShuffleBlockId(shuffleId, 1, reduceId))))
+        .thenReturn(badBuf)
+
+      val mapOutputTracker = mock(classOf[MapOutputTracker])
+      val infos = Seq(
+        (ShuffleBlockId(shuffleId, 0, reduceId), goodBytes.length.toLong, 0),
+        (ShuffleBlockId(shuffleId, 1, reduceId), goodBytes.length.toLong, 1))
+      when(mapOutputTracker.getMapSizesByExecutorId(
+        shuffleId, 0, numMaps, reduceId, reduceId + 1))
+        .thenReturn(Seq((localBlockManagerId, infos)).iterator)
+
+      val shuffleHandle = {
+        val dependency = mock(classOf[GpuShuffleDependency[Int, Int, Int]])
+        when(dependency.serializer).thenReturn(serializer)
+        when(dependency.aggregator).thenReturn(None)
+        when(dependency.keyOrdering).thenReturn(None)
+        new ShuffleHandleWithMetrics[Int, Int, Int](shuffleId, Map.empty, dependency)
+      }
+
+      val serializerManager = new SerializerManager(
+        serializer,
+        new SparkConf()
+          .set(config.SHUFFLE_COMPRESS, false)
+          .set(config.SHUFFLE_SPILL_COMPRESS, false))
+
+      val taskContext = TaskContext.empty()
+      val metrics = taskContext.taskMetrics.createTempShuffleReadMetrics()
+      val shuffleReader = new RapidsShuffleThreadedReader[Int, Int](
+        0, numMaps, reduceId, reduceId + 1, shuffleHandle, taskContext, metrics,
+        maxBytesInFlight = 1024 * 1024, serializerManager, blockManager,
+        mapOutputTracker = mapOutputTracker, numReaderThreads = numReaderThreads)
+
+      var caught: Throwable = null
+      try {
+        val iter = shuffleReader.read()
+        intercept[InjectedShuffleErrorInTests] {
+          try {
+            while (iter.hasNext) {
+              val rec = iter.next()
+              rec.asInstanceOf[Product2[Any, Any]]._2.asInstanceOf[ColumnarBatch].close()
+            }
+          } catch {
+            case t: Throwable =>
+              caught = t
+              throw t
+          }
+        }
+      } finally {
+        taskContext.markTaskCompleted(Option(caught))
+      }
+      assert(goodBuf.callsToRetain === 1 && goodBuf.callsToRelease === 1)
+      assert(badBuf.callsToRetain === 1 && badBuf.callsToRelease === 1)
+    })
+  }
 }
