@@ -19,7 +19,7 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
-import java.io.{ByteArrayOutputStream, InputStream}
+import java.io.{ByteArrayOutputStream, InputStream, IOException}
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
@@ -1066,6 +1066,64 @@ class RapidsShuffleThreadedReaderSuite
       }
       assert(buf0.refCnt() === 0)
       assert(buf1.refCnt() === 0)
+    })
+  }
+
+  test("RapidsBufferReleasingInputStream releases buffer even when delegate close throws") {
+    val testConf = new SparkConf(false)
+    SparkSessionHolder.withSparkSession(testConf, _ => {
+      val localBmId = BlockManagerId("test-client", "test-client", 1)
+      val blockId = ShuffleBlockId(49, 0, 15)
+      val underlying = new NioManagedBuffer(ByteBuffer.wrap(Array[Byte](1, 2, 3, 4)))
+      val retainCount = new AtomicInteger(0)
+      val releaseCount = new AtomicInteger(0)
+      val buf = new ManagedBuffer {
+        override def size(): Long = underlying.size()
+        override def nioByteBuffer(): ByteBuffer = underlying.nioByteBuffer()
+        override def convertToNetty(): AnyRef = underlying.convertToNetty()
+        override def retain(): ManagedBuffer = {
+          retainCount.incrementAndGet()
+          underlying.retain()
+        }
+        override def release(): ManagedBuffer = {
+          releaseCount.incrementAndGet()
+          underlying.release()
+        }
+        override def createInputStream(): InputStream = {
+          val del = underlying.createInputStream()
+          new InputStream {
+            override def read(): Int = del.read()
+            override def close(): Unit = {
+              del.close()
+              throw new IOException("simulated close failure")
+            }
+          }
+        }
+      }
+      val bm = mock(classOf[BlockManager])
+      when(bm.blockManagerId).thenReturn(localBmId)
+      when(bm.getLocalBlockData(meq(blockId))).thenReturn(buf)
+
+      val ser = new GpuColumnarBatchSerializer(Map.empty.withDefaultValue(NoopMetric),
+        Array.empty, RapidsConf.ShuffleKudoMode.CPU, true, false)
+      val uncompSerMgr = new SerializerManager(
+        ser, new SparkConf().set(config.SHUFFLE_COMPRESS, false))
+      val tc = TaskContext.empty()
+      try {
+        val iter = RapidsShuffleBlockFetcherIterator.makeThreadedIterator(
+          tc, bm, SparkEnv.get,
+          Seq((localBmId, Seq((blockId, 4L, 0)))).iterator,
+          uncompSerMgr, tc.taskMetrics.createTempShuffleReadMetrics(),
+          fetchContinuousBlocksInBatch = false, numReaderThreads = 2)
+        val (_, stream) = iter.next()
+        intercept[IOException] {
+          stream.close()
+        }
+        assert(retainCount.get() === 1)
+        assert(releaseCount.get() === 1)
+      } finally {
+        tc.markTaskCompleted(None)
+      }
     })
   }
 }
