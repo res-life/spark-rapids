@@ -16,8 +16,23 @@
 
 package com.nvidia.spark.rapids
 
+import java.io.File
+
+import scala.collection.JavaConverters._
+
+import ai.rapids.cudf.HostMemoryBuffer
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.delta.{DeltaProvider, NoDeltaProvider}
+import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
+import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
+import com.nvidia.spark.rapids.parquet.{CpuCompressionConfig, ParquetPartitionReaderBase}
 import com.nvidia.spark.rapids.spill.SpillFramework
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.metadata.{BlockMetaData, CompressionCodecName}
+import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.schema.MessageType
 import org.mockito.Mockito.when
 import org.scalatestplus.mockito.MockitoSugar.mock
 
@@ -429,6 +444,170 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
       unclaimedMeta.initReasons()
       unclaimedSource.tagUnclaimedParquetSubclass(unclaimedMeta)
       assert(!unclaimedMeta.canThisBeReplaced)
+    }
+  }
+
+  test("Parquet buffered footer and omitted statistics across reader modes and CPU decompress") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withCpuSparkSession { spark =>
+        import spark.implicits._
+        // Multiple files with dictionary-encoded columns (low cardinality), high-cardinality
+        // wide strings (large min/max statistics kept under MAX_STATS_SIZE=4096 so they are
+        // serialized), nulls, and Snappy compression.
+        (0 until 3).foreach { part =>
+          val pad = "x" * 1024
+          val df = spark.range(part * 100L, (part + 1) * 100L, 1, 1).map { i =>
+            val dictStr = if (i % 7 == 0) null else s"cat_${i % 5}"
+            val wideStr = f"$i%06d_$pad"
+            val nullableInt: java.lang.Integer = if (i % 11 == 0) null else (i % 13).toInt
+            (i, dictStr, wideStr, nullableInt)
+          }.toDF("id", "dict_col", "wide_col", "int_col")
+          df.write
+            .option("compression", "snappy")
+            .option("parquet.block.size", "8192")
+            .parquet(s"$path/p=$part")
+        }
+      }
+
+      val baseConf = new SparkConf()
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.files.maxPartitionBytes", "1g")
+        .set("spark.sql.files.minPartitionNum", "1")
+      val expected = withCpuSparkSession(
+        _.read.parquet(path).orderBy("id").collect(), baseConf)
+
+      // Verify the fixture actually produces Snappy dictionary-encoded chunks and large
+      // serialized statistics, and that copyAndUncompressBlocksData omits statistics
+      // consistently with computeBlockMetaData.
+      val parquetFile = new File(s"$path/p=0").listFiles()
+        .find(_.getName.endsWith(".parquet"))
+        .getOrElse(fail("Expected written Parquet part file"))
+      val hadoopConf = new Configuration(false)
+      val filePath = new Path(parquetFile.toURI)
+      val footer = withResource(
+        ParquetFileReader.open(HadoopInputFile.fromPath(filePath, hadoopConf))) { r =>
+        r.getFooter
+      }
+      val origBlocks = footer.getBlocks.asScala.toSeq
+      val schema = footer.getFileMetaData.getSchema
+      val origCols = origBlocks.flatMap(_.getColumns.asScala)
+      assert(origCols.forall(_.getCodec == CompressionCodecName.SNAPPY),
+        "Fixture should be Snappy-compressed so CPU Snappy decompression path executes")
+      assert(origCols.exists(c =>
+        c.getEncodingStats != null && c.getEncodingStats.hasDictionaryPages &&
+          c.getDictionaryPageOffset > 0),
+        "Fixture should contain at least one dictionary-encoded column chunk")
+      assert(origCols.exists(c => c.getStatistics != null && !c.getStatistics.isEmpty),
+        "Fixture should contain non-empty column statistics")
+
+      val cpuDecompressCfg = CpuCompressionConfig(
+        decompressSnappyCpu = true,
+        decompressZstdCpu = false,
+        decompressLz4Cpu = true)
+      class FooterTestHelper extends ParquetPartitionReaderBase {
+        override def compressCfg: CpuCompressionConfig = cpuDecompressCfg
+        override def conf: Configuration = hadoopConf
+        override def execMetrics: Map[String, GpuMetric] = Map.empty
+        override def fileIO: RapidsFileIO = new HadoopFileIO(hadoopConf)
+        override def isSchemaCaseSensitive: Boolean = false
+
+        def runCompute(bs: Seq[BlockMetaData], start: Long): Seq[BlockMetaData] =
+          computeBlockMetaData(bs, start)
+        def runFooterSize(bs: Seq[BlockMetaData], s: MessageType): Long =
+          calculateParquetFooterSize(bs, s)
+        def runOutputSize(bs: Seq[BlockMetaData], s: MessageType): Long =
+          calculateParquetOutputSize(bs, s)
+        def runCopyUncompress(
+            fp: Path,
+            out: HostMemoryOutputStream,
+            bs: Seq[BlockMetaData],
+            start: Long): Seq[BlockMetaData] =
+          copyAndUncompressBlocksData(fp, out, bs, start, Map.empty, cpuDecompressCfg)
+      }
+      val helper = new FooterTestHelper()
+
+      val computedBlocks = helper.runCompute(origBlocks, 4L)
+      val origFooterSize = helper.runFooterSize(origBlocks, schema)
+      val computedFooterSize = helper.runFooterSize(computedBlocks, schema)
+      val extraMem = helper.calculateExtraMemoryForParquetFooter(
+        origBlocks.head.getColumns.size(), origBlocks.size)
+      assert(origFooterSize > computedFooterSize + extraMem,
+        s"Fixture stats overhead (${origFooterSize - computedFooterSize}) should exceed " +
+          s"extraMem ($extraMem) so retaining stats in copyAndUncompressBlocksData fails")
+
+      val estTotalBytes = helper.runOutputSize(origBlocks, schema)
+      val uncompressedBlocks = withResource(HostMemoryBuffer.allocate(estTotalBytes)) { hmb =>
+        withResource(new HostMemoryOutputStream(hmb)) { out =>
+          out.write(Array[Byte]('P', 'A', 'R', '1'))
+          helper.runCopyUncompress(filePath, out, origBlocks, out.getPos)
+        }
+      }
+      uncompressedBlocks.zip(origBlocks).foreach { case (ub, ob) =>
+        ub.getColumns.asScala.zip(ob.getColumns.asScala).foreach { case (uc, oc) =>
+          assert(uc.getCodec == CompressionCodecName.UNCOMPRESSED)
+          assert(uc.getStatistics == null)
+          assert(uc.getEncodingStats == oc.getEncodingStats)
+          if (oc.getDictionaryPageOffset > 0) {
+            assert(uc.getDictionaryPageOffset > 0)
+          } else {
+            assert(uc.getDictionaryPageOffset == 0L)
+          }
+        }
+      }
+      val uncompressedFooterSize = helper.runFooterSize(uncompressedBlocks, schema)
+      assert(uncompressedFooterSize <= computedFooterSize + extraMem,
+        s"Decompressed footer ($uncompressedFooterSize) exceeded estimated budget " +
+          s"(${computedFooterSize + extraMem})")
+
+      val modes: Seq[(String, Seq[(String, String)])] = Seq(
+        ("PERFILE", Seq.empty),
+        ("COALESCING", Seq.empty),
+        ("COALESCING", Seq(
+          RapidsConf.PARQUET_DECOMPRESS_CPU.key -> "true",
+          RapidsConf.PARQUET_DECOMPRESS_CPU_SNAPPY.key -> "true")),
+        ("MULTITHREADED", Seq(
+          RapidsConf.READER_MULTITHREADED_COMBINE_THRESHOLD.key -> "64m",
+          RapidsConf.READER_MULTITHREADED_READ_KEEP_ORDER.key -> "true"))
+      )
+
+      modes.foreach { case (readerType, extra) =>
+        val conf = baseConf.clone()
+          .set(RapidsConf.PARQUET_READER_TYPE.key, readerType)
+        extra.foreach { case (k, v) => conf.set(k, v) }
+        withGpuSparkSession({ spark =>
+          val df = spark.read.parquet(path).orderBy("id")
+          val scans = df.queryExecution.executedPlan.collect {
+            case scan: GpuFileSourceScanExec => scan
+          }
+          assert(scans.size == 1, s"Expected GPU Parquet scan for $readerType ($extra)")
+          assert(df.inputFiles.length == 3)
+          assert(scans.head.inputRDD.getNumPartitions == 1,
+            s"Expected all 3 files in 1 partition for $readerType ($extra)")
+          readerType match {
+            case "COALESCING" =>
+              scans.head.readerFactory match {
+                case factory: MultiFilePartitionReaderFactoryBase =>
+                  assert(!factory.useMultiThread(df.inputFiles))
+                case other => fail(s"Expected MultiFilePartitionReaderFactoryBase, got $other")
+              }
+            case "MULTITHREADED" =>
+              scans.head.readerFactory match {
+                case factory: MultiFilePartitionReaderFactoryBase =>
+                  assert(factory.useMultiThread(df.inputFiles))
+                case other => fail(s"Expected MultiFilePartitionReaderFactoryBase, got $other")
+              }
+            case "PERFILE" =>
+              assert(scans.head.rapidsConf.isParquetPerFileReadEnabled)
+          }
+          val actual = df.collect()
+          assert(actual.sameElements(expected),
+            s"GPU/CPU mismatch for $readerType ($extra)")
+          val expectedBatches = if (readerType == "PERFILE") 3L else 1L
+          assert(scans.head.metrics(GpuMetric.NUM_OUTPUT_BATCHES).value == expectedBatches,
+            s"Unexpected GPU output batch count for $readerType ($extra)")
+        }, conf)
+      }
     }
   }
 }
