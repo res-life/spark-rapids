@@ -1372,8 +1372,11 @@ private class RapidsBufferReleasingInputStream(
   override def close(): Unit = {
     if (!closed) {
       try {
-        delegate.close()
-        currentResult.buf.release()
+        try {
+          delegate.close()
+        } finally {
+          currentResult.buf.release()
+        }
       } finally {
         // Unset the flag when a remote request finished and free memory is fairly enough.
         if (isNetworkReqDone) {

@@ -1325,11 +1325,15 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
                   limiterAcquireFailCount.foreach(_ += 1)
                   // Do not block the shared readerPool thread; return block to task pending queue.
                   if (!closed.get()) {
+                    val pb = PendingBlock(deserStream, batchIter, inputStream, nextSize)
                     queuedPendingBlocks.incrementAndGet()
-                    handedOffPending = true
-                    queued.offer(PendingBlock(deserStream, batchIter, inputStream, nextSize))
-                    if (closed.get()) {
-                      drainQueuedItemsOnly()
+                    if (queued.offer(pb)) {
+                      handedOffPending = true
+                      if (closed.get()) {
+                        drainQueuedItemsOnly()
+                      }
+                    } else {
+                      queuedPendingBlocks.decrementAndGet()
                     }
                   }
                   keepGoing = false
@@ -1488,7 +1492,10 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       }
     }
 
-    onTaskCompletion(context) {
+    // Register directly on TaskContext (not ScalableTaskCompletion) so Spark's LIFO teardown
+    // guarantees worker cancellation and stream closure complete before
+    // RapidsShuffleFetchCompletionListener cleans up downloaded shuffle temp files.
+    context.addTaskCompletionListener[Unit](_ => {
       closed.set(true)
       val snapshot = activeTasks.asScala.toArray
       val runningTasks = new ArrayBuffer[BlockDecodeTask]()
@@ -1558,7 +1565,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       if (fallbackIter != null) {
         fallbackIter.close()
       }
-    }
+    })
 
     private def runBlockDecode(
         initDeser: org.apache.spark.serializer.DeserializationStream,
@@ -1622,7 +1629,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
             fetcherIterator.hasNext &&
             openBlocks.get() < maxInFlightBlocks &&
             inFlightBlocks.get() < maxInFlightBlocks &&
-            (fetcherIterator.resultCount > 0 || (inFlightBlocks.get() == 0 && queued.isEmpty))) {
+            (fetcherIterator.resultCount > 0 ||
+              (nextRecord == null && inFlightBlocks.get() == 0 && queued.isEmpty))) {
           val readBlockedStart = System.nanoTime()
           val (_, inputStream) = fetcherIterator.next()
           val ioWaitThisBlock = System.nanoTime() - readBlockedStart
