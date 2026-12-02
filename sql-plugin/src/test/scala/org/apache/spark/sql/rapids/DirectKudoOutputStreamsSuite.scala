@@ -355,6 +355,10 @@ class DirectKudoOutputStreamsSuite extends AnyFunSuite {
   test("DirectKudoOutputStreams validates byte array and HostMemoryBuffer write bounds") {
     withResource(HostMemoryBuffer.allocate(16, false)) { src =>
       withResource(new SegmentedHostOutputStream(64)) { target =>
+        assertThrows[NullPointerException](target.writeFromHostBuffer(null, 0L, 0))
+        assertThrows[IndexOutOfBoundsException](target.writeFromHostBuffer(src, -1L, 1))
+        assertThrows[IndexOutOfBoundsException](target.writeFromHostBuffer(src, 0L, -1))
+        assertThrows[IndexOutOfBoundsException](target.writeFromHostBuffer(src, 10L, 8))
         val streams = Seq(
           new DirectKudoOutputStreams.Uncompressed(target),
           new DirectKudoOutputStreams.Lz4(target, 1024)) ++

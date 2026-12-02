@@ -368,6 +368,10 @@ public final class SegmentedHostOutputStream extends OutputStream {
 
   public void writeFromHostBuffer(HostMemoryBuffer src, long srcOffset, int length) {
     requireOpen();
+    Objects.requireNonNull(src, "src");
+    if (srcOffset < 0 || length < 0 || srcOffset > src.getLength() - length) {
+      throw new IndexOutOfBoundsException();
+    }
     while (length > 0) {
       SlabPool.ActiveSlab slab = writableSlab(1);
       int amount = Math.min(length, slab.capacity - slab.pos);

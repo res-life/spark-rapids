@@ -297,7 +297,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
   private val serializer = dep.serializer.newInstance()
   private val fileBufferSize = sparkConf.get(config.SHUFFLE_FILE_BUFFER_SIZE).toInt * 1024
   private val slabPoolMaxSize = {
-    val maxBuf = new RapidsConf(sparkConf).partialFileBufferMaxSize
+    val entry = RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE
+    val maxBuf = sparkConf.getOption(entry.key).map(entry.converter).getOrElse(entry.defaultValue)
     math.min(maxBuf, 4L * 1024 * 1024).toInt
   }
   private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
@@ -549,6 +550,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         scheduled.set(false)
         if (completionFuture.isDone) {
           closeOutputStreamQuietly()
+          closeSlabPoolQuietly()
         }
 
         // Recheck after clearing scheduled to avoid losing work queued during the transition.

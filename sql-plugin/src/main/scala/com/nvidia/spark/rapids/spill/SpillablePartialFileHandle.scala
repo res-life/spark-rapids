@@ -582,25 +582,25 @@ class SpillablePartialFileHandle private (
     }
 
     // Try to read from memory buffer with lock protection
-    synchronized {
+    val fellBackToFile = synchronized {
       // Double-check after acquiring lock
       if (spilledToDisk) {
-        // Spilled while waiting for lock, read from file instead
-        // (file is guaranteed to be complete before spilledToDisk is set)
-        return readFromFile()
-      }
-
-      // Still in memory, read with lock held to prevent concurrent spill
-      host match {
-        case Some(buffer) =>
-          buffer.getBytes(bytes, offset, readPosition, actualLength)
-          readPosition += actualLength
-          actualLength
-        case None =>
-          throw new IllegalStateException(
-            "Host buffer is null but spilledToDisk is false")
+        // Spilled while waiting for lock; release monitor before reading from file.
+        true
+      } else {
+        // Still in memory, read with lock held to prevent concurrent spill
+        host match {
+          case Some(buffer) =>
+            buffer.getBytes(bytes, offset, readPosition, actualLength)
+            readPosition += actualLength
+            return actualLength
+          case None =>
+            throw new IllegalStateException(
+              "Host buffer is null but spilledToDisk is false")
+        }
       }
     }
+    if (fellBackToFile) readFromFile() else -1
   }
 
   /**
@@ -651,23 +651,24 @@ class SpillablePartialFileHandle private (
     }
 
     // Try to read from memory buffer with lock protection
-    synchronized {
+    val fellBackToFile = synchronized {
       // Double-check after acquiring lock
       if (spilledToDisk) {
-        // Spilled while waiting for lock, read from file instead
-        return readFromFileChannel()
-      }
-
-      // Still in memory, read with lock held to prevent concurrent spill
-      host match {
-        case Some(buffer) =>
-          buffer.getBytes(bytes, offset, position, actualLength)
-          actualLength
-        case None =>
-          throw new IllegalStateException(
-            "Host buffer is null but spilledToDisk is false")
+        // Spilled while waiting for lock; release monitor before reading from file.
+        true
+      } else {
+        // Still in memory, read with lock held to prevent concurrent spill
+        host match {
+          case Some(buffer) =>
+            buffer.getBytes(bytes, offset, position, actualLength)
+            return actualLength
+          case None =>
+            throw new IllegalStateException(
+              "Host buffer is null but spilledToDisk is false")
+        }
       }
     }
+    if (fellBackToFile) readFromFileChannel() else -1
   }
 
   /**
