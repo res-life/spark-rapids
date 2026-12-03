@@ -2806,6 +2806,43 @@ trait GpuHashJoin extends GpuJoinExec {
       joinTime: GpuMetric,
       hashBackendProvider: HashBackendProvider =
         OnDemandHashBackendProvider): Iterator[ColumnarBatch] = {
+    GpuHashJoinStaticHelper.doJoinStatic(
+      joinType, buildSide, compareNullsEqual, buildKeys, boundBuildKeys, boundStreamKeys,
+      boundConditionLeftRight, condition, left.output.size, right.output.size,
+      streamedPlan.output, builtBatch, stream, joinOptions, numOutputRows, numOutputBatches,
+      opTime, joinTime, hashBackendProvider)
+  }
+}
+
+private[execution] object GpuHashJoinStaticHelper {
+  import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+  import com.nvidia.spark.rapids.{GpuExpression, GpuMetric, LazySpillableColumnarBatch,
+    SpillableColumnarBatch, SpillPriorities}
+  import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
+  import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, JoinType,
+    LeftOuter, RightOuter}
+  import org.apache.spark.sql.vectorized.ColumnarBatch
+
+  def doJoinStatic(
+      joinType: JoinType,
+      buildSide: GpuBuildSide,
+      compareNullsEqual: Boolean,
+      buildKeys: Seq[Expression],
+      boundBuildKeys: Seq[GpuExpression],
+      boundStreamKeys: Seq[GpuExpression],
+      boundConditionLeftRight: Option[GpuExpression],
+      condition: Option[Expression],
+      leftOutputSize: Int,
+      rightOutputSize: Int,
+      streamedOutput: Seq[Attribute],
+      builtBatch: ColumnarBatch,
+      stream: Iterator[ColumnarBatch],
+      joinOptions: JoinOptions,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric,
+      joinTime: GpuMetric,
+      hashBackendProvider: HashBackendProvider): Iterator[ColumnarBatch] = {
 
     val filterOutNull = GpuHashJoin.buildSideNeedsNullFilter(joinType, compareNullsEqual,
       buildSide, buildKeys)
@@ -2834,7 +2871,7 @@ trait GpuHashJoin extends GpuJoinExec {
       case ExistenceJoin(_) =>
         // Create a new LazyCompiledCondition for this iterator (it takes ownership)
         val lazyCond = boundConditionLeftRight.map { cond =>
-          LazyCompiledCondition(cond, left.output.size, right.output.size)
+          LazyCompiledCondition(cond, leftOutputSize, rightOutputSize)
         }
         new HashedExistenceJoinIterator(
           spillableBuiltBatch,
@@ -2853,11 +2890,11 @@ trait GpuHashJoin extends GpuJoinExec {
         // stream batches have been processed, including when the stream is empty.
         // Create a new LazyCompiledCondition for this iterator (it takes ownership)
         val lazyCond = boundConditionLeftRight.map { cond =>
-          LazyCompiledCondition(cond, left.output.size, right.output.size)
+          LazyCompiledCondition(cond, leftOutputSize, rightOutputSize)
         }
         new HashOuterJoinIterator(joinType, spillableBuiltBatch, boundBuildKeys, None,
           None,
-          lazyStream, boundStreamKeys, streamedPlan.output,
+          lazyStream, boundStreamKeys, streamedOutput,
           lazyCond, joinOptions, buildSide,
           compareNullsEqual, condition, opTime, joinTime, hashBackendProvider)
       case _ =>
@@ -2866,15 +2903,15 @@ trait GpuHashJoin extends GpuJoinExec {
           // Create a new LazyCompiledCondition for this iterator (it takes ownership)
           val lazyCond = LazyCompiledCondition(
             boundConditionLeftRight.get,
-            left.output.size,
-            right.output.size)
+            leftOutputSize,
+            rightOutputSize)
           new ConditionalHashJoinIterator(spillableBuiltBatch, boundBuildKeys, None,
-            lazyStream, boundStreamKeys, streamedPlan.output, lazyCond,
+            lazyStream, boundStreamKeys, streamedOutput, lazyCond,
             joinOptions, joinType, buildSide,
             compareNullsEqual, condition, opTime, joinTime, hashBackendProvider)
         } else {
           new HashJoinIterator(spillableBuiltBatch, boundBuildKeys, None,
-            lazyStream, boundStreamKeys, streamedPlan.output, joinOptions,
+            lazyStream, boundStreamKeys, streamedOutput, joinOptions,
             joinType, buildSide, compareNullsEqual, condition, opTime, joinTime,
             hashBackendProvider)
         }
