@@ -361,17 +361,23 @@ trait GpuExec extends SparkPlan with Logging {
     }
   }
 
-  final override def doExecuteColumnar(): RDD[ColumnarBatch] = {
-    this.dumpLoreMetaInfo()
-    // this is the core of op time new
-    val origin = wrapWithTimeTrackingRDD(internalDoExecuteColumnar())
-    val wrappedForLORE = this.dumpLoreRDD(origin)
+  final override def doExecuteColumnar(): RDD[ColumnarBatch] =
+    executeColumnarRDD(internalDoExecuteColumnar())
 
-    val metrics = getTaskMetrics
-    if (metrics.isDefined) {
-      new GpuTaskMetricsRegistrationRDD(wrappedForLORE, metrics.get)
-    } else {
-      wrappedForLORE
+  /** Applies operator timing, LORE, and task-metric registration to a columnar RDD. */
+  protected final def executeColumnarRDD(rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(sparkContext) {
+      this.dumpLoreMetaInfo()
+      // this is the core of op time new
+      val origin = wrapWithTimeTrackingRDD(rdd)
+      val wrappedForLORE = this.dumpLoreRDD(origin)
+
+      val metrics = getTaskMetrics
+      if (metrics.isDefined) {
+        new GpuTaskMetricsRegistrationRDD(wrappedForLORE, metrics.get)
+      } else {
+        wrappedForLORE
+      }
     }
   }
 
