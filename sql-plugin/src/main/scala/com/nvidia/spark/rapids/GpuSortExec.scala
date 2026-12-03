@@ -130,32 +130,51 @@ case class GpuSortExec(
     val outputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val outOfCore = sortType == OutOfCoreSort
     val singleBatch = sortType == FullSortSingleBatch
-    child.executeColumnar().mapPartitions { cbIter =>
-      val taskTrackers = writeTrackers.map { tcs =>
-        tcs.map(_.newTaskInstance().asInstanceOf[GpuWriteTaskStatsTracker])
-      }
-      val finalIter = if (outOfCore) {
-        val iter = GpuOutOfCoreSortIterator(cbIter, sorter,
-          targetSize, opTime, sortTime, outputBatch, outputRows)
-        onTaskCompletion(iter.close())
-        iter
-      } else {
-        GpuSortEachBatchIterator(cbIter, sorter, singleBatch,
-          opTime, sortTime, outputBatch, outputRows)
-      }
-      if (taskTrackers.exists(_.nonEmpty)) {
-        finalIter.map { cb =>
-          taskTrackers.get.foreach { tc =>
-            tc.setSortTime(sortTime.value)
-            tc.setSortOpTime(opTime.value)
-          }
-          cb
-        }
-      } else {
-        finalIter
-      }
+    GpuSortRddHelper.executeSortRdd(
+      child.executeColumnar(), writeTrackers, outOfCore, sorter,
+      targetSize, singleBatch, opTime, sortTime, outputBatch, outputRows)
+  }
+}
 
-    }
+private[rapids] object GpuSortRddHelper {
+  def executeSortRdd(
+      rdd: RDD[ColumnarBatch],
+      writeTrackers: Option[Seq[org.apache.spark.sql.rapids.GpuWriteJobStatsTracker]],
+      outOfCore: Boolean,
+      sorter: GpuSorter,
+      targetSize: Long,
+      singleBatch: Boolean,
+      opTime: GpuMetric,
+      sortTime: GpuMetric,
+      outputBatch: GpuMetric,
+      outputRows: GpuMetric): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, cbIter: Iterator[ColumnarBatch]) => {
+        val taskTrackers = writeTrackers.map { tcs =>
+          tcs.map(_.newTaskInstance().asInstanceOf[GpuWriteTaskStatsTracker])
+        }
+        val finalIter = if (outOfCore) {
+          val iter = GpuOutOfCoreSortIterator(cbIter, sorter,
+            targetSize, opTime, sortTime, outputBatch, outputRows)
+          onTaskCompletion(iter.close())
+          iter
+        } else {
+          GpuSortEachBatchIterator(cbIter, sorter, singleBatch,
+            opTime, sortTime, outputBatch, outputRows)
+        }
+        if (taskTrackers.exists(_.nonEmpty)) {
+          finalIter.map { cb =>
+            taskTrackers.get.foreach { tc =>
+              tc.setSortTime(sortTime.value)
+              tc.setSortOpTime(opTime.value)
+            }
+            cb
+          }
+        } else {
+          finalIter
+        }
+      })
   }
 }
 

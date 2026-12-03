@@ -73,7 +73,6 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
   extends ShimUnaryExecNode with GpuExec {
 
   import GpuMetric._
-  import GpuShuffleCoalesceUtils._
 
   override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
@@ -101,10 +100,24 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
     val dataTypes = GpuColumnVector.extractTypes(schema)
     val readOption = CoalesceReadOption(conf)
 
-    child.executeColumnar().mapPartitions { iter =>
-      getGpuShuffleCoalesceIterator(iter, targetSize, dataTypes,
-        readOption, metricsMap)
-    }
+    GpuShuffleCoalesceRddHelper.executeShuffleCoalesceRdd(
+      child.executeColumnar(), targetSize, dataTypes, readOption, metricsMap)
+  }
+}
+
+private[rapids] object GpuShuffleCoalesceRddHelper {
+  def executeShuffleCoalesceRdd(
+      rdd: RDD[ColumnarBatch],
+      targetSize: Long,
+      dataTypes: Array[DataType],
+      readOption: CoalesceReadOption,
+      metricsMap: Map[String, GpuMetric]): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+        GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
+          iter, targetSize, dataTypes, readOption, metricsMap)
+      })
   }
 }
 
