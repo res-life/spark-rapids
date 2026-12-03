@@ -21,8 +21,11 @@ import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsOutputFile;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.spark.SparkContext;
+import org.apache.spark.TaskContext;
+import org.apache.spark.broadcast.Broadcast;
+import org.apache.spark.sql.rapids.GpuBroadcastHadoopConfCache;
 import org.apache.spark.util.SerializableConfiguration;
 
 import java.io.IOException;
@@ -33,11 +36,25 @@ import java.util.Objects;
  * <br/>
  */
 public class HadoopFileIO implements RapidsFileIO {
-    private final SerializableConfiguration hadoopConf;
+    private final Broadcast<SerializableConfiguration> broadcastedConf;
+    private final SerializableConfiguration fallbackConf;
 
     public HadoopFileIO(Configuration hadoopConf) {
         Objects.requireNonNull(hadoopConf, "hadoopConf can't be null");
-        this.hadoopConf = new SerializableConfiguration(hadoopConf);
+        scala.Option<SparkContext> scOpt = TaskContext.get() == null
+            ? org.apache.spark.SparkContext$.MODULE$.getActive()
+            : scala.Option.empty();
+        if (scOpt.isDefined()) {
+            this.broadcastedConf = GpuBroadcastHadoopConfCache.getOrCreate(scOpt.get(), hadoopConf);
+            this.fallbackConf = null;
+        } else {
+            this.broadcastedConf = null;
+            this.fallbackConf = new SerializableConfiguration(hadoopConf);
+        }
+    }
+
+    private Configuration resolvedConf() {
+        return broadcastedConf != null ? broadcastedConf.value().value() : fallbackConf.value();
     }
 
     @Override
@@ -48,19 +65,20 @@ public class HadoopFileIO implements RapidsFileIO {
     @Override
     public RapidsInputFile newInputFile(Path path) throws IOException {
         String scheme = path.toUri().getScheme();
+        Configuration conf = resolvedConf();
         if (scheme != null && scheme.startsWith("s3") && RapidsInputFiles.isS3PerfEnabled()) {
-            return S3InputFile.create(path, hadoopConf.value());
+            return S3InputFile.create(path, conf);
         }
         if (scheme != null && (scheme.equals("gs") || scheme.equals("gcs")) &&
                 RapidsInputFiles.isGCSPerfEnabled()) {
-            return GCSInputFile.create(path, hadoopConf.value());
+            return GCSInputFile.create(path, conf);
         }
-        return HadoopInputFile.create(path, hadoopConf.value());
+        return HadoopInputFile.create(path, conf);
     }
 
     @Override
     public HadoopOutputFile newOutputFile(String path) throws IOException {
         Objects.requireNonNull(path, "path can't be null");
-        return HadoopOutputFile.create(new Path(path), hadoopConf.value());
+        return HadoopOutputFile.create(new Path(path), resolvedConf());
     }
 }
