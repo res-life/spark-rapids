@@ -33,59 +33,59 @@ import org.apache.spark.util.{AccumulatorV2, LongAccumulator, Utils}
 class GpuTaskMetrics extends Serializable with Logging {
   private val semaphoreHoldingTime = new NanoSecondAccumulator
   private val semWaitTimeNs = new NanoSecondAccumulator
-  private val retryCount = new LongAccumulator
-  private val splitAndRetryCount = new LongAccumulator
-  private val retryBlockTime = new NanoSecondAccumulator
-  private val retryComputationTime = new NanoSecondAccumulator
+  private var retryCount = new LongAccumulator
+  private var splitAndRetryCount = new LongAccumulator
+  private var retryBlockTime = new NanoSecondAccumulator
+  private var retryComputationTime = new NanoSecondAccumulator
   // onGpuTask means a task that has data in GPU memory.
   // Since it's not easy to decided if a task has data in GPU memory,
   // We only count the tasks that had held semaphore before,
   // so it's very likely to have data in GPU memory
-  private val onGpuTasksInWaitingQueueAvgCount = new AvgLongAccumulator
-  private val onGpuTasksInWaitingQueueMaxCount = new MaxLongAccumulator
+  private var onGpuTasksInWaitingQueueAvgCount = new AvgLongAccumulator
+  private var onGpuTasksInWaitingQueueMaxCount = new MaxLongAccumulator
 
   // This is used to track the max parallelism of multithreaded readers
-  private val multithreadReaderMaxParallelism = new MaxLongAccumulator
+  private var multithreadReaderMaxParallelism = new MaxLongAccumulator
 
   // This is used to track the maximum concurrent tasks in PrioritySemaphore
-  private val maxConcurrentGpuTasks = new MaxLongAccumulator
+  private var maxConcurrentGpuTasks = new MaxLongAccumulator
 
   // Spill
-  private val spillToHostTimeNs = new NanoSecondAccumulator
-  private val spillToDiskTimeNs = new NanoSecondAccumulator
-  private val readSpillFromHostTimeNs = new NanoSecondAccumulator
-  private val readSpillFromDiskTimeNs = new NanoSecondAccumulator
-  private val spillToHostBytes = new SizeInBytesAccumulator
-  private val spillToDiskBytes = new SizeInBytesAccumulator
-  private val outputBatchBytes = new SizeInBytesAccumulator
+  private var spillToHostTimeNs = new NanoSecondAccumulator
+  private var spillToDiskTimeNs = new NanoSecondAccumulator
+  private var readSpillFromHostTimeNs = new NanoSecondAccumulator
+  private var readSpillFromDiskTimeNs = new NanoSecondAccumulator
+  private var spillToHostBytes = new SizeInBytesAccumulator
+  private var spillToDiskBytes = new SizeInBytesAccumulator
+  private var outputBatchBytes = new SizeInBytesAccumulator
 
-  private val maxDeviceMemoryBytes = new HighWatermarkAccumulator
-  private val maxHostMemoryBytes = new HighWatermarkAccumulator
-  private val maxPageableMemoryBytes = new HighWatermarkAccumulator
-  private val maxPinnedMemoryBytes = new HighWatermarkAccumulator
-  private val maxDiskMemoryBytes = new HighWatermarkAccumulator
+  private var maxDeviceMemoryBytes = new HighWatermarkAccumulator
+  private var maxHostMemoryBytes = new HighWatermarkAccumulator
+  private var maxPageableMemoryBytes = new HighWatermarkAccumulator
+  private var maxPinnedMemoryBytes = new HighWatermarkAccumulator
+  private var maxDiskMemoryBytes = new HighWatermarkAccumulator
 
-  private val maxGpuFootprint = new SizeInBytesAccumulator
+  private var maxGpuFootprint = new SizeInBytesAccumulator
 
   // Disk write savings from SpillablePartialFileHandle
-  private val diskWriteSavedBytes = new LongAccumulator
+  private var diskWriteSavedBytes = new LongAccumulator
 
   // PerfIO S3 backend executor counts — each executor contributes 1 to its active backend
   // per stage, making it easy to see from the event log whether PerfIO is enabled on all nodes.
-  private val perfioS3NettyExecutors = new LongAccumulator
-  private val perfioS3CrtExecutors = new LongAccumulator
-  private val perfioS3S3aExecutors = new LongAccumulator
-  private val perfioS3IcebergFallbacks = new LongAccumulator
-  private val perfioS3RequestLimiterTotalWaitTime = new NanoSecondAccumulator
-  private val perfioS3RequestLimiterMaxWaitingRequests = new MaxLongAccumulator
+  private var perfioS3NettyExecutors = new LongAccumulator
+  private var perfioS3CrtExecutors = new LongAccumulator
+  private var perfioS3S3aExecutors = new LongAccumulator
+  private var perfioS3IcebergFallbacks = new LongAccumulator
+  private var perfioS3RequestLimiterTotalWaitTime = new NanoSecondAccumulator
+  private var perfioS3RequestLimiterMaxWaitingRequests = new MaxLongAccumulator
 
   // GCS PerfIO executor counts split by the connector-repackaged SDK transport.
-  private val perfioGcsHttpExecutors = new LongAccumulator
-  private val perfioGcsGrpcExecutors = new LongAccumulator
+  private var perfioGcsHttpExecutors = new LongAccumulator
+  private var perfioGcsGrpcExecutors = new LongAccumulator
 
-  private var maxHostBytesAllocated: Long = 0
-  private var maxPageableBytesAllocated: Long = 0
-  private var maxPinnedBytesAllocated: Long = 0
+  @transient private var maxHostBytesAllocated = new AtomicLong(0L)
+  @transient private var maxPageableBytesAllocated = new AtomicLong(0L)
+  @transient private var maxPinnedBytesAllocated = new AtomicLong(0L)
 
   private var maxDiskBytesAllocated: Long = 0
 
@@ -93,20 +93,28 @@ class GpuTaskMetrics extends Serializable with Logging {
 
   def getMaxDiskBytesAllocated: Long = maxDiskBytesAllocated
 
-  def getHostBytesAllocated: Long = GpuTaskMetrics.hostBytesAllocated.get()
+  def getHostBytesAllocated: Long = GpuTaskMetrics.getHostBytesAllocated
 
-  def getMaxHostBytesAllocated: Long = maxHostBytesAllocated
+  def getMaxHostBytesAllocated: Long = maxHostBytesAllocated.get()
+
+  def getMaxPageableBytesAllocated: Long = maxPageableBytesAllocated.get()
+
+  def getMaxPinnedBytesAllocated: Long = maxPinnedBytesAllocated.get()
+
+  private[rapids] def updateHostBytesPeak(
+      hostTotal: Long,
+      poolTotal: Long,
+      isPinned: Boolean): Unit = {
+    GpuTaskMetrics.updateMax(maxHostBytesAllocated, hostTotal)
+    if (isPinned) {
+      GpuTaskMetrics.updateMax(maxPinnedBytesAllocated, poolTotal)
+    } else {
+      GpuTaskMetrics.updateMax(maxPageableBytesAllocated, poolTotal)
+    }
+  }
 
   def incHostBytesAllocated(bytes: Long, isPinned: Boolean): Unit = {
-    GpuTaskMetrics.incHostBytesAllocated(bytes, isPinned)
-    maxHostBytesAllocated = maxHostBytesAllocated.max(GpuTaskMetrics.hostBytesAllocated.get())
-    if (isPinned) {
-      maxPinnedBytesAllocated =
-        maxPinnedBytesAllocated.max(GpuTaskMetrics.pinnedBytesAllocated.get())
-    } else {
-      maxPageableBytesAllocated = maxPageableBytesAllocated.max(
-        GpuTaskMetrics.pageableBytesAllocated.get())
-    }
+    GpuTaskMetrics.incHostBytesAllocated(bytes, isPinned, this)
   }
 
   def decHostBytesAllocated(bytes: Long, isPinned: Boolean): Unit = {
@@ -122,7 +130,7 @@ class GpuTaskMetrics extends Serializable with Logging {
     GpuTaskMetrics.decDiskBytesAllocated(bytes)
   }
 
-  private val metrics = Map[String, AccumulatorV2[_, _]](
+  @transient private lazy val metrics = Map[String, AccumulatorV2[_, _]](
     "gpuTime" -> semaphoreHoldingTime,
     "gpuSemaphoreWait" -> semWaitTimeNs,
     "gpuRetryCount" -> retryCount,
@@ -158,11 +166,51 @@ class GpuTaskMetrics extends Serializable with Logging {
   )
 
   def register(sc: SparkContext): Unit = {
+    val level = sc.conf.get("spark.rapids.sql.metrics.level", "MODERATE")
+    val essentialOnly = "ESSENTIAL".equalsIgnoreCase(level)
+    val s3Perf = !essentialOnly && com.nvidia.spark.rapids.fileio.RapidsInputFiles.isS3PerfEnabled()
+    val gcsPerf = !essentialOnly &&
+      com.nvidia.spark.rapids.fileio.RapidsInputFiles.isGCSPerfEnabled()
+    if (!s3Perf) {
+      perfioS3NettyExecutors = null
+      perfioS3CrtExecutors = null
+      perfioS3S3aExecutors = null
+      perfioS3IcebergFallbacks = null
+      perfioS3RequestLimiterTotalWaitTime = null
+      perfioS3RequestLimiterMaxWaitingRequests = null
+    }
+    if (!gcsPerf) {
+      perfioGcsHttpExecutors = null
+      perfioGcsGrpcExecutors = null
+    }
+    if (essentialOnly) {
+      retryCount = null
+      splitAndRetryCount = null
+      retryBlockTime = null
+      retryComputationTime = null
+      onGpuTasksInWaitingQueueAvgCount = null
+      onGpuTasksInWaitingQueueMaxCount = null
+      multithreadReaderMaxParallelism = null
+      maxConcurrentGpuTasks = null
+      spillToHostTimeNs = null
+      spillToDiskTimeNs = null
+      readSpillFromHostTimeNs = null
+      readSpillFromDiskTimeNs = null
+      spillToHostBytes = null
+      spillToDiskBytes = null
+      outputBatchBytes = null
+      maxDeviceMemoryBytes = null
+      maxHostMemoryBytes = null
+      maxPageableMemoryBytes = null
+      maxPinnedMemoryBytes = null
+      maxDiskMemoryBytes = null
+      maxGpuFootprint = null
+      diskWriteSavedBytes = null
+    }
     metrics.foreach { case (k, m) =>
-      // This is not a public API, but the only way to get failed task
-      // If we run into problems we can use use sc.register(m, k), but
-      // it would not allow us to collect metrics for failed tasks.
-      m.register(sc, Some(k), true)
+      if (m != null) {
+        m.register(sc, Some(k), true)
+      }
     }
   }
 
@@ -173,7 +221,9 @@ class GpuTaskMetrics extends Serializable with Logging {
   // Called by Java when deserializing an object
   private def readObject(in: ObjectInputStream): Unit = Utils.tryOrIOException {
     in.defaultReadObject()
-    // Now we need to make sure that we are registered with the proper task
+    maxHostBytesAllocated = new AtomicLong(0L)
+    maxPageableBytesAllocated = new AtomicLong(0L)
+    maxPinnedBytesAllocated = new AtomicLong(0L)
     GpuTaskMetrics.registerOnTask(this)
   }
 
@@ -186,7 +236,7 @@ class GpuTaskMetrics extends Serializable with Logging {
       try {
         f
       } finally {
-        timer.add(System.nanoTime() - start)
+        if (timer != null) timer.add(System.nanoTime() - start)
       }
     }
   }
@@ -199,7 +249,7 @@ class GpuTaskMetrics extends Serializable with Logging {
       try {
         f
       } finally {
-        timer.add(System.nanoTime() - start)
+        if (timer != null) timer.add(System.nanoTime() - start)
       }
     }
   }
@@ -229,7 +279,7 @@ class GpuTaskMetrics extends Serializable with Logging {
   }
 
   def recordSpillToHost(sizeInBytes: Long): Unit = {
-    spillToHostBytes.add(sizeInBytes)
+    if (spillToHostBytes != null) spillToHostBytes.add(sizeInBytes)
   }
 
   /**
@@ -237,38 +287,38 @@ class GpuTaskMetrics extends Serializable with Logging {
    * (e.g. a broadcast loop join) over-counts relative to the per-node SQL metric.
    */
   def recordOutputBatchBytes(bytes: Long): Unit = {
-    outputBatchBytes.add(bytes)
+    if (outputBatchBytes != null) outputBatchBytes.add(bytes)
   }
 
   def recordSpillToDisk(sizeInBytes: Long): Unit = {
-    spillToDiskBytes.add(sizeInBytes)
+    if (spillToDiskBytes != null) spillToDiskBytes.add(sizeInBytes)
   }
 
   def updateRetry(taskAttemptId: Long): Unit = {
     val rc = RmmSpark.getAndResetNumRetryThrow(taskAttemptId)
-    if (rc > 0) {
+    if (rc > 0 && retryCount != null) {
       retryCount.add(rc)
     }
 
     val src = RmmSpark.getAndResetNumSplitRetryThrow(taskAttemptId)
-    if (src > 0) {
+    if (src > 0 && splitAndRetryCount != null) {
       splitAndRetryCount.add(src)
     }
 
     val timeNs = RmmSpark.getAndResetBlockTimeNs(taskAttemptId)
-    if (timeNs > 0) {
+    if (timeNs > 0 && retryBlockTime != null) {
       retryBlockTime.add(timeNs)
     }
 
     val compNs = RmmSpark.getAndResetComputeTimeLostToRetryNs(taskAttemptId)
-    if (compNs > 0) {
+    if (compNs > 0 && retryComputationTime != null) {
       retryComputationTime.add(compNs)
     }
   }
 
   def updateMaxMemory(taskAttemptId: Long): Unit = {
     val maxMem = RmmSpark.getAndResetGpuMaxMemoryAllocated(taskAttemptId)
-    if (maxMem > 0) {
+    if (maxMem > 0 && maxDeviceMemoryBytes != null) {
       // These metrics track the max amount of memory that is allocated on the gpu and disk,
       // respectively, during the lifespan of a task. However, this update function only gets called
       // once on task completion, whereas the actual logic tracking of the max value during memory
@@ -279,42 +329,47 @@ class GpuTaskMetrics extends Serializable with Logging {
       }
       maxDeviceMemoryBytes.add(maxMem)
     }
-    if (maxHostBytesAllocated > 0) {
-      maxHostMemoryBytes.add(maxHostBytesAllocated)
+    val maxHost = maxHostBytesAllocated.get()
+    if (maxHost > 0 && maxHostMemoryBytes != null) {
+      maxHostMemoryBytes.add(maxHost)
     }
-    if (maxPageableBytesAllocated > 0) {
-      maxPageableMemoryBytes.add(maxPageableBytesAllocated)
+    val maxPageable = maxPageableBytesAllocated.get()
+    if (maxPageable > 0 && maxPageableMemoryBytes != null) {
+      maxPageableMemoryBytes.add(maxPageable)
     }
-    if (maxPinnedBytesAllocated > 0) {
-      maxPinnedMemoryBytes.add(maxPinnedBytesAllocated)
+    val maxPinned = maxPinnedBytesAllocated.get()
+    if (maxPinned > 0 && maxPinnedMemoryBytes != null) {
+      maxPinnedMemoryBytes.add(maxPinned)
     }
-    if (maxDiskBytesAllocated > 0) {
+    if (maxDiskBytesAllocated > 0 && maxDiskMemoryBytes != null) {
       maxDiskMemoryBytes.add(maxDiskBytesAllocated)
     }
   }
 
   def updateFootprint(taskAttemptId: Long): Unit = {
     val maxFootprint = RmmSpark.getMaxGpuTaskMemory(taskAttemptId)
-    if (maxFootprint > 0) {
+    if (maxFootprint > 0 && maxGpuFootprint != null) {
       maxGpuFootprint.setValue(maxFootprint)
     }
   }
 
   def recordOnGpuTasksWaitingNumber(num: Int): Unit = {
-    onGpuTasksInWaitingQueueAvgCount.add(num)
-    onGpuTasksInWaitingQueueMaxCount.add(num)
+    if (num > 0) {
+      if (onGpuTasksInWaitingQueueAvgCount != null) onGpuTasksInWaitingQueueAvgCount.add(num)
+      if (onGpuTasksInWaitingQueueMaxCount != null) onGpuTasksInWaitingQueueMaxCount.add(num)
+    }
   }
 
   def recordConcurrentGpuTasks(currentConcurrentTasks: Long): Unit = {
-    maxConcurrentGpuTasks.add(currentConcurrentTasks)
+    if (maxConcurrentGpuTasks != null) maxConcurrentGpuTasks.add(currentConcurrentTasks)
   }
 
   def updateMultithreadReaderMaxParallelism(parallelism: Long): Unit = {
-    multithreadReaderMaxParallelism.add(parallelism)
+    if (multithreadReaderMaxParallelism != null) multithreadReaderMaxParallelism.add(parallelism)
   }
 
   def addDiskWriteSaved(bytes: Long): Unit = {
-    diskWriteSavedBytes.add(bytes)
+    if (diskWriteSavedBytes != null) diskWriteSavedBytes.add(bytes)
   }
 
   /**
@@ -328,6 +383,15 @@ class GpuTaskMetrics extends Serializable with Logging {
       case "crt"   => perfioS3CrtExecutors
       case _       => perfioS3S3aExecutors
     }
+    recordPerfioBackendOnce(acc)
+  }
+
+  /**
+   * Metric recording must never fail a task, so an accumulator that is not registered yet
+   * (AccumulatorV2.id throws) is ignored.
+   */
+  private def recordPerfioBackendOnce(acc: LongAccumulator): Unit = {
+    if (acc == null) return
     try {
       if (PerfIO.reportedBackendAccIds.add(acc.id)) {
         acc.add(1L)
@@ -344,26 +408,24 @@ class GpuTaskMetrics extends Serializable with Logging {
       case "grpc" => perfioGcsGrpcExecutors
       case _      => perfioGcsHttpExecutors
     }
-    try {
-      if (PerfIO.reportedBackendAccIds.add(acc.id)) {
-        acc.add(1L)
-      }
-    } catch {
-      case _: IllegalArgumentException => // accumulator not yet registered; no-op
-    }
+    recordPerfioBackendOnce(acc)
   }
 
   def recordPerfioS3IcebergFallback(): Unit = {
-    perfioS3IcebergFallbacks.add(1L)
+    if (perfioS3IcebergFallbacks != null) perfioS3IcebergFallbacks.add(1L)
   }
 
   @transient private lazy val requestLimiterMetricsRecorder = new LimiterMetricsRecorder {
     override def recordWaitTime(waitTimeNanos: Long): Unit = {
-      perfioS3RequestLimiterTotalWaitTime.add(waitTimeNanos)
+      if (perfioS3RequestLimiterTotalWaitTime != null) {
+        perfioS3RequestLimiterTotalWaitTime.add(waitTimeNanos)
+      }
     }
 
     override def recordWaitingRequests(waitingRequests: Int): Unit = {
-      perfioS3RequestLimiterMaxWaitingRequests.add(waitingRequests.toLong)
+      if (perfioS3RequestLimiterMaxWaitingRequests != null) {
+        perfioS3RequestLimiterMaxWaitingRequests.add(waitingRequests.toLong)
+      }
     }
   }
 
