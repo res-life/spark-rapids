@@ -73,6 +73,20 @@ public final class GpuCompShuffleJni {
       ok = false;
     }
     LOADED = ok;
+    if (ok) {
+      com.nvidia.spark.rapids.fileio.hadoop.HadoopInputFile.registerPosixReader(
+          new com.nvidia.spark.rapids.fileio.hadoop.HadoopInputFile.PosixRangeReader() {
+            @Override
+            public int readTail(String path, long offset, int len, byte[] dst) {
+              return posixReadTail(path, offset, len, dst);
+            }
+            @Override
+            public int readRangesToAddr(
+                String path, long[] inOffs, long[] lens, long[] outOffs, int count, long baseAddr) {
+              return posixReadRangesToAddr(path, inOffs, lens, outOffs, count, baseAddr);
+            }
+          });
+    }
   }
 
   private GpuCompShuffleJni() {}

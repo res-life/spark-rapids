@@ -1409,6 +1409,8 @@ abstract class MultiFileCoalescingPartitionReaderBase(
    * @param clippedSchema the clipped schema is used to calculate the estimated output size
    * @return the HostMemoryBuffer
    */
+  protected def useParentBufferDirectly: Boolean = false
+
   private def readPartFiles(
       chunk: FileMajorBlockChunk,
       clippedSchema: SchemaBase): SpillableHostBuffer = {
@@ -1441,10 +1443,11 @@ abstract class MultiFileCoalescingPartitionReaderBase(
           val allOutputBlocks = scala.collection.mutable.ArrayBuffer[DataBlockBase]()
           val tc = TaskContext.get
           val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
+          val directParent = useParentBufferDirectly
           filesAndBlocks.foreach { case (file, blocks) =>
             val fileBlockSize = blocks.map(_.getBlockSize).sum
             // use a single buffer and slice it up for different files if we need
-            val outLocal = hmb.slice(offset, fileBlockSize)
+            val outLocal = if (directParent) hmb else hmb.slice(offset, fileBlockSize)
             // Third, copy the blocks for each file in parallel using background threads
             val runner = getBatchRunner(tc, file, outLocal, blocks, offset, batchContext)
             MultiFileReaderUtils.attachFilePathToMissingFile(runner, file)
