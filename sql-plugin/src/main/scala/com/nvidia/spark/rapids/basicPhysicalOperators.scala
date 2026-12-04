@@ -109,7 +109,7 @@ object GpuProjectExec {
   }
 
   @tailrec
-  private def extractSingleBoundIndex(expr: Expression): Option[Int] = expr match {
+  private[rapids] def extractSingleBoundIndex(expr: Expression): Option[Int] = expr match {
     case ga: GpuAlias => extractSingleBoundIndex(ga.child)
     case br: GpuBoundReference => Some(br.ordinal)
     case _ => None
@@ -216,6 +216,7 @@ object GpuProjectExec {
    * @param boundExprs the expressions to run
    * @return the resulting batch
    */
+
   def projectAndCloseWithRetrySingleBatch(sb: SpillableColumnarBatch,
       boundExprs: Seq[Expression]): ColumnarBatch = {
     withResource(sb) { _ =>
@@ -1120,6 +1121,24 @@ private[rapids] object GpuProjectRddHelper {
    * output batches per input. Operators with one-output-per-input state must
    * preserve the single-batch path.
    */
+  def isPureIdentity(inputColCount: Int): Boolean = {
+    exprTiers.length == 1 && {
+      val tier = exprTiers.head
+      if (tier.length != inputColCount) {
+        false
+      } else {
+        var idx = 0
+        var allMatch = true
+        val it = tier.iterator
+        while (allMatch && it.hasNext) {
+          allMatch = GpuProjectExec.extractSingleBoundIndex(it.next()).contains(idx)
+          idx += 1
+        }
+        allMatch
+      }
+    }
+  }
+
   def projectAndCloseStreamingWithSplitRetry(sb: SpillableColumnarBatch): Iterator[ColumnarBatch] =
     projectAndCloseStreamingWithSplitRetry(sb, allowMultipleOutputBatches = true)
 
@@ -1323,11 +1342,47 @@ object GpuFilter {
   }
 
 
+  private val tlFilterStreakMap =
+    ThreadLocal.withInitial[java.util.WeakHashMap[GpuTieredProject, Array[Int]]](
+      () => new java.util.WeakHashMap[GpuTieredProject, Array[Int]]())
+
+  private def getStreak(bc: GpuTieredProject): Array[Int] = {
+    val map = tlFilterStreakMap.get()
+    var st = map.get(bc)
+    if (st == null) {
+      st = Array(0)
+      map.put(bc, st)
+    }
+    st
+  }
+
   def apply(
       batch: ColumnarBatch,
       boundCondition: GpuTieredProject): ColumnarBatch = {
-    val checkedFilterMask = computeCheckedFilterMask(boundCondition, batch)
-    doFilter(checkedFilterMask, batch)
+    val streak = getStreak(boundCondition)
+    if (streak(0) >= 2 && batch.numCols() > 0) {
+      withResource(boundCondition.project(batch)) { filterBatch =>
+        val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
+        val colTypes = GpuColumnVector.extractTypes(batch)
+        withResource(GpuColumnVector.from(batch)) { tbl =>
+          withResource(tbl.filter(filterMask.getBase)) { filteredData =>
+            val out = GpuColumnVector.from(filteredData, colTypes)
+            if (out.numRows() == batch.numRows()) {
+              streak(0) = 0
+            }
+            out
+          }
+        }
+      }
+    } else {
+      val checkedFilterMask = computeCheckedFilterMask(boundCondition, batch)
+      if (checkedFilterMask.isDefined) {
+        streak(0) += 1
+      } else {
+        streak(0) = 0
+      }
+      doFilter(checkedFilterMask, batch)
+    }
   }
 }
 
