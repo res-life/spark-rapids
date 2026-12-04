@@ -59,26 +59,55 @@ class NvtxWithMetrics(name: String, color: NvtxColor, val metrics: Seq[GpuMetric
  *  by the amount of time spent in the range
  */
 object NvtxIdWithMetrics {
+  private[rapids] val nvtxEnabled: Boolean =
+    java.lang.Boolean.getBoolean("ai.rapids.cudf.nvtx.enabled") ||
+      java.lang.Boolean.getBoolean("ai.rapids.cudf.nvtx.debug")
 
   def apply[V](nvtxId: NvtxId, metric: GpuMetric)(block: => V): V = {
+    if (!nvtxEnabled && (metric eq NoopMetric)) {
+      return block
+    }
     val activated = metric.tryActivateTimer(Seq.empty)
+    if (!activated && !nvtxEnabled) {
+      return block
+    }
     val start = if (activated) System.nanoTime() else 0L
-    try {
-      // Mirrors NvtxId.apply; keep the push/pop ordering in sync.
+    if (!nvtxEnabled) {
       try {
-        nvtxId.push()
         block
       } finally {
-        nvtxId.pop()
-      }
-    } finally {
-      if (activated) {
         metric.deactivateTimer(System.nanoTime() - start, Seq.empty)
+      }
+    } else {
+      try {
+        try {
+          nvtxId.push()
+          block
+        } finally {
+          nvtxId.pop()
+        }
+      } finally {
+        if (activated) {
+          metric.deactivateTimer(System.nanoTime() - start, Seq.empty)
+        }
       }
     }
   }
 
   def apply[V](nvtxId: NvtxId, metrics: GpuMetric*)(block: => V): V = {
+    if (!nvtxEnabled) {
+      var anyReal = false
+      var i = 0
+      val n = metrics.length
+      while (i < n && !anyReal) {
+        if (metrics(i) ne NoopMetric) anyReal = true
+        i += 1
+      }
+      if (!anyReal) {
+        return block
+      }
+      return GpuMetric.ns(metrics, Seq.empty)(block)
+    }
     GpuMetric.ns(metrics, Seq.empty) {
       nvtxId.apply(block)
     }
