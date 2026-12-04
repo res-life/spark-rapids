@@ -52,14 +52,14 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   private val outputFile = blockResolver.getDataFile(shuffleId, mapId)
   private var outputTempFile: File = null
 
-  // RAPIDS configuration
-  private val rapidsConf = new RapidsConf(sparkConf)
-  private val initialBufferSize = rapidsConf.partialFileBufferInitialSize
-  private val maxBufferSize = rapidsConf.partialFileBufferMaxSize
-  private val memoryThreshold = rapidsConf.partialFileBufferMemoryThreshold
+  // RAPIDS configuration (cached per SparkConf on executors to avoid per-task RapidsConf creation)
+  private val cachedConf = RapidsLocalDiskShuffleMapOutputWriter.getCachedConf(sparkConf)
+  private val initialBufferSize = cachedConf.initialBufferSize
+  private val maxBufferSize = cachedConf.maxBufferSize
+  private val memoryThreshold = cachedConf.memoryThreshold
 
   // Read Spark's shuffle sync configuration to maintain compatibility
-  private val syncWrites = sparkConf.get("spark.shuffle.sync", "false").toBoolean
+  private val syncWrites = cachedConf.syncWrites
 
   // RAPIDS optimization: use SpillablePartialFileHandle for unified storage
   @volatile private var partialFileHandle: Option[SpillablePartialFileHandle] = None
@@ -447,6 +447,36 @@ class RapidsLocalDiskShuffleMapOutputWriter(
       // Update statistics for predictive buffer sizing
       completedPartitionCount += 1
       completedPartitionBytes += bytesWritten
+    }
+  }
+}
+
+private[io] object RapidsLocalDiskShuffleMapOutputWriter {
+  final class CachedWriterConf(
+      val sparkConf: SparkConf,
+      val initialBufferSize: Long,
+      val maxBufferSize: Long,
+      val memoryThreshold: Double,
+      val syncWrites: Boolean)
+
+  @volatile private var cachedConf: CachedWriterConf = null
+
+  def getCachedConf(sparkConf: SparkConf): CachedWriterConf = {
+    val cur = cachedConf
+    if (org.apache.spark.TaskContext.get() != null && cur != null && (cur.sparkConf eq sparkConf)) {
+      cur
+    } else {
+      val rc = new RapidsConf(sparkConf)
+      val built = new CachedWriterConf(
+        sparkConf = sparkConf,
+        initialBufferSize = rc.partialFileBufferInitialSize,
+        maxBufferSize = rc.partialFileBufferMaxSize,
+        memoryThreshold = rc.partialFileBufferMemoryThreshold,
+        syncWrites = sparkConf.get("spark.shuffle.sync", "false").toBoolean)
+      if (org.apache.spark.TaskContext.get() != null) {
+        cachedConf = built
+      }
+      built
     }
   }
 }

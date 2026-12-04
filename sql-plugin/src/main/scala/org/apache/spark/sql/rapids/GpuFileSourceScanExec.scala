@@ -178,9 +178,16 @@ case class GpuFileSourceScanExec(
   @transient lazy val selectedPartitions: Array[PartitionDirectory] = {
     val optimizerMetadataTimeNs = relation.location.metadataOpsTimeNs.getOrElse(0L)
     val startTime = System.nanoTime()
-    val pdsArr = relation.location.listFiles(
-        partitionFilters.filterNot(isDynamicPruningFilter), dataFilters).toArray
-    val (filesNum, filesSize) = computeFilesNumAndSize(pdsArr)
+    val staticFilters = partitionFilters.filterNot(isDynamicPruningFilter)
+    val loc = relation.location
+    val (pdsArr, filesNum, filesSize) =
+      if (loc.getClass == classOf[org.apache.spark.sql.execution.datasources.InMemoryFileIndex]) {
+        GpuFileSourceScanPartitionCache.getOrCompute(loc, staticFilters, dataFilters)
+      } else {
+        val arr = loc.listFiles(staticFilters, dataFilters).toArray
+        val (fn, fs) = computeFilesNumAndSize(arr)
+        (arr, fn, fs)
+      }
     cachedDynamicFilesNum = filesNum
     cachedDynamicFilesSize = filesSize
     logDebug(s"File listing took: ${System.nanoTime() - startTime}")
@@ -527,24 +534,8 @@ case class GpuFileSourceScanExec(
   override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val scanTime = gpuLongMetric(SCAN_TIME)
-    inputRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
-      new Iterator[ColumnarBatch] {
-
-        override def hasNext: Boolean = {
-          // The `FileScanRDD` returns an iterator which scans the file during the `hasNext` call.
-          scanTime.ns {
-            val res = batches.hasNext
-            res
-          }
-        }
-
-        override def next(): ColumnarBatch = {
-          val batch = batches.next()
-          numOutputRows += batch.numRows()
-          batch
-        }
-      }
-    }
+    GpuFileSourceScanPartitionCache.wrapScanRdd(
+      inputRDD.asInstanceOf[RDD[ColumnarBatch]], scanTime, numOutputRows)
   }
 
   override val nodeNamePrefix: String = "GpuFile"
@@ -631,9 +622,14 @@ case class GpuFileSourceScanExec(
       logInfo(s"Planning scan with bin packing, max size: $maxSplitBytes bytes, " +
         s"open cost is considered as scanning $openCostInBytes bytes.")
 
-      val splitFiles = FilePartitionShims.splitFiles(dParts, fsRelation, maxSplitBytes)
-
-      FilePartitionShims.getFilePartitions(fsRelation, splitFiles, maxSplitBytes)
+      if (fsRelation.location.getClass ==
+          classOf[org.apache.spark.sql.execution.datasources.InMemoryFileIndex]) {
+        GpuFileSourceScanPartitionCache.getOrComputeFilePartitions(
+          dParts, fsRelation, maxSplitBytes, openCostInBytes)
+      } else {
+        val splitFiles = FilePartitionShims.splitFiles(dParts, fsRelation, maxSplitBytes)
+        FilePartitionShims.getFilePartitions(fsRelation, splitFiles, maxSplitBytes)
+      }
     }
     getFinalRDD(readFile, partitions)
   }
@@ -772,5 +768,100 @@ object GpuFileSourceScanExec {
     } else {
       throw new IllegalArgumentException(s"${cls.getCanonicalName} is not supported")
     }
+  }
+}
+
+private[rapids] object GpuFileSourceScanPartitionCache {
+  import org.apache.spark.sql.execution.datasources.{FileIndex, FilePartition, HadoopFsRelation, PartitionDirectory}
+
+  private val filePartitionsCache =
+    new java.util.WeakHashMap[
+      Array[PartitionDirectory],
+      java.util.concurrent.ConcurrentHashMap[(Long, Long, Class[_]), Seq[FilePartition]]]()
+
+  def getOrComputeFilePartitions(
+      dParts: Array[PartitionDirectory],
+      fsRelation: HadoopFsRelation,
+      maxSplitBytes: Long,
+      openCostInBytes: Long): Seq[FilePartition] = {
+    var inner = filePartitionsCache.synchronized { filePartitionsCache.get(dParts) }
+    if (inner == null) {
+      inner = new java.util.concurrent.ConcurrentHashMap[
+        (Long, Long, Class[_]), Seq[FilePartition]](4)
+      filePartitionsCache.synchronized {
+        val existing = filePartitionsCache.get(dParts)
+        if (existing != null) inner = existing else filePartitionsCache.put(dParts, inner)
+      }
+    }
+    val key: (Long, Long, Class[_]) = (
+      maxSplitBytes, openCostInBytes, fsRelation.fileFormat.getClass)
+    var cached = inner.get(key)
+    if (cached == null) {
+      val splitFiles = FilePartitionShims.splitFiles(dParts, fsRelation, maxSplitBytes)
+      cached = FilePartitionShims.getFilePartitions(fsRelation, splitFiles, maxSplitBytes)
+      if (inner.size() < 16) inner.putIfAbsent(key, cached)
+    }
+    cached
+  }
+
+  def wrapScanRdd(
+      rdd: RDD[ColumnarBatch],
+      scanTime: GpuMetric,
+      numOutputRows: GpuMetric): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, batches: Iterator[ColumnarBatch]) => {
+        new Iterator[ColumnarBatch] {
+          override def hasNext: Boolean = scanTime.ns { batches.hasNext }
+          override def next(): ColumnarBatch = {
+            val batch = batches.next()
+            numOutputRows += batch.numRows()
+            batch
+          }
+        }
+      })
+  }
+
+  private val cache =
+    new java.util.WeakHashMap[
+      FileIndex,
+      java.util.concurrent.ConcurrentHashMap[
+        Seq[Expression], (Array[PartitionDirectory], Long, Long)]]()
+
+  def getOrCompute(
+      loc: FileIndex,
+      staticFilters: Seq[Expression],
+      dataFilters: Seq[Expression]): (Array[PartitionDirectory], Long, Long) = {
+    var inner = cache.synchronized { cache.get(loc) }
+    if (inner == null) {
+      inner = new java.util.concurrent.ConcurrentHashMap[
+        Seq[Expression], (Array[PartitionDirectory], Long, Long)](4)
+      cache.synchronized {
+        val existing = cache.get(loc)
+        if (existing != null) inner = existing else cache.put(loc, inner)
+      }
+    }
+    var cached = inner.get(staticFilters)
+    if (cached == null) {
+      val arr = loc.listFiles(staticFilters, dataFilters).toArray
+      var num = 0L
+      var size = 0L
+      var i = 0
+      val n = arr.length
+      while (i < n) {
+        val files = arr(i).files
+        val fn = files.length
+        num += fn
+        var j = 0
+        while (j < fn) {
+          size += files(j).getLen
+          j += 1
+        }
+        i += 1
+      }
+      cached = (arr, num, size)
+      if (inner.size() < 64) inner.putIfAbsent(staticFilters, cached)
+    }
+    cached
   }
 }
