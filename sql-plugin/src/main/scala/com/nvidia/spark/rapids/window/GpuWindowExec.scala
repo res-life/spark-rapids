@@ -176,9 +176,27 @@ case class GpuWindowExec(
     val boundOrderSpec = GpuBindReferences.bindReferences(gpuOrderSpec, child.output,
       allMetrics)
 
-    child.executeColumnar().mapPartitions { iter =>
-      new GpuWindowIterator(iter, boundWindowOps, boundPartitionSpec, boundOrderSpec,
-        output.map(_.dataType).toArray, numOutputBatches, numOutputRows, opTime)
-    }
+    GpuWindowRddHelper.executeWindowRdd(
+      child.executeColumnar(), boundWindowOps, boundPartitionSpec, boundOrderSpec,
+      output.map(_.dataType).toArray, numOutputBatches, numOutputRows, opTime)
+  }
+}
+
+private[window] object GpuWindowRddHelper {
+  def executeWindowRdd(
+      rdd: RDD[ColumnarBatch],
+      boundWindowOps: Seq[GpuExpression],
+      boundPartitionSpec: Seq[GpuExpression],
+      boundOrderSpec: Seq[SortOrder],
+      outTypes: Array[DataType],
+      numOutputBatches: GpuMetric,
+      numOutputRows: GpuMetric,
+      opTime: GpuMetric): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+        new GpuWindowIterator(iter, boundWindowOps, boundPartitionSpec, boundOrderSpec,
+          outTypes, numOutputBatches, numOutputRows, opTime)
+      })
   }
 }

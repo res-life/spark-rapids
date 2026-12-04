@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,14 +18,15 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.ColumnVector
+import ai.rapids.cudf.{ColumnVector, DType, HostColumnVector, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetry
 import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.types.{StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DateType, DoubleType,
+  FloatType, IntegerType, LongType, ShortType, StringType, StructType, TimestampType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
@@ -92,31 +93,113 @@ case class BatchWithPartitionData(
    *
    * @return A sequence of GpuColumnVectors, one for each partitioned column in the schema.
    */
-  private def buildPartitionColumns(): Seq[GpuColumnVector] = {
-    closeOnExcept(new Array[GpuColumnVector](partitionSchema.length)) { partitionColumns =>
-      for ((field, colIndex) <- partitionSchema.zipWithIndex) {
-        val dataType = field.dataType
-        // Create an array to hold the individual columns for each partition.
-        val singlePartCols = partitionedRowsData.safeMap {
-          case PartitionRowData(valueRow, rowNum) =>
-            val singleValue = valueRow.get(colIndex, dataType)
-            withResource(GpuScalar.from(singleValue, dataType)) { singleScalar =>
-              // Create a column vector from the GPU scalar, associated with the row number.
-              ColumnVector.fromScalar(singleScalar, rowNum)
-            }
-        }
+  private def canUseFastRepeat(dt: DataType): Boolean = dt match {
+    case IntegerType | LongType | ShortType | ByteType | FloatType | DoubleType |
+         BooleanType | DateType | TimestampType | StringType => true
+    case _ => false
+  }
 
-        // Concatenate the individual columns into a single column vector.
-        val concatenatedColumn = withResource(singlePartCols) { _ =>
-          if (singlePartCols.length > 1) {
-            ColumnVector.concatenate(singlePartCols: _*)
-          } else {
-            singlePartCols.head.incRefCount()
+  private def buildHostPartColumn(colIndex: Int, dt: DataType): HostColumnVector = {
+    val n = partitionedRowsData.length
+    val cudfType = dt match {
+      case IntegerType => DType.INT32
+      case LongType => DType.INT64
+      case ShortType => DType.INT16
+      case ByteType => DType.INT8
+      case FloatType => DType.FLOAT32
+      case DoubleType => DType.FLOAT64
+      case BooleanType => DType.BOOL8
+      case DateType => DType.TIMESTAMP_DAYS
+      case TimestampType => DType.TIMESTAMP_MICROSECONDS
+      case StringType => DType.STRING
+      case other => throw new IllegalStateException(s"Unexpected type $other")
+    }
+    val bType = new HostColumnVector.BasicType(true, cudfType)
+    withResource(new HostColumnVector.ColumnBuilder(bType, n)) { builder =>
+      var i = 0
+      while (i < n) {
+        val row = partitionedRowsData(i).rowValue
+        if (row.isNullAt(colIndex)) {
+          builder.appendNull()
+        } else {
+          dt match {
+            case IntegerType | DateType => builder.append(row.getInt(colIndex))
+            case LongType | TimestampType => builder.append(row.getLong(colIndex))
+            case ShortType => builder.append(row.getShort(colIndex))
+            case ByteType => builder.append(row.getByte(colIndex))
+            case FloatType => builder.append(row.getFloat(colIndex))
+            case DoubleType => builder.append(row.getDouble(colIndex))
+            case BooleanType => builder.append(row.getBoolean(colIndex))
+            case StringType => builder.appendUTF8String(row.getUTF8String(colIndex).getBytes)
+            case other => throw new IllegalStateException(s"Unexpected type $other")
           }
         }
-        partitionColumns(colIndex) = GpuColumnVector.from(concatenatedColumn, field.dataType)
+        i += 1
       }
-      partitionColumns
+      builder.build()
+    }
+  }
+
+  private def buildPartitionColumns(): Seq[GpuColumnVector] = {
+    val numParts = partitionedRowsData.length
+    if (numParts > 1 && partitionSchema.forall(f => canUseFastRepeat(f.dataType))) {
+      val counts = new Array[Int](numParts)
+      var i = 0
+      while (i < numParts) {
+        counts(i) = partitionedRowsData(i).rowNum
+        i += 1
+      }
+      val devCols = closeOnExcept(new Array[ColumnVector](partitionSchema.length)) { arr =>
+        var c = 0
+        while (c < partitionSchema.length) {
+          withResource(buildHostPartColumn(c, partitionSchema(c).dataType)) { hcv =>
+            arr(c) = hcv.copyToDevice()
+          }
+          c += 1
+        }
+        arr
+      }
+      val repeatedTbl = withResource(devCols) { _ =>
+        withResource(new Table(devCols: _*)) { valsTbl =>
+          withResource(ColumnVector.fromInts(counts: _*)) { countsCol =>
+            valsTbl.repeat(countsCol)
+          }
+        }
+      }
+      withResource(repeatedTbl) { tbl =>
+        closeOnExcept(new Array[GpuColumnVector](partitionSchema.length)) { out =>
+          var c = 0
+          while (c < partitionSchema.length) {
+            out(c) = GpuColumnVector.from(tbl.getColumn(c).incRefCount(),
+              partitionSchema(c).dataType)
+            c += 1
+          }
+          out
+        }
+      }
+    } else {
+      closeOnExcept(new Array[GpuColumnVector](partitionSchema.length)) { partitionColumns =>
+        for ((field, colIndex) <- partitionSchema.zipWithIndex) {
+          val dataType = field.dataType
+          val singlePartCols = partitionedRowsData.safeMap {
+            case PartitionRowData(valueRow, rowNum) =>
+              val singleValue = valueRow.get(colIndex, dataType)
+              withResource(GpuScalar.from(singleValue, dataType)) { singleScalar =>
+                ColumnVector.fromScalar(singleScalar, rowNum)
+              }
+          }
+
+          val concatenatedColumn = withResource(singlePartCols) { _ =>
+            if (singlePartCols.length > 1) {
+              ColumnVector.concatenate(singlePartCols: _*)
+            } else {
+              singlePartCols.head.incRefCount()
+            }
+          }
+          partitionColumns(colIndex) = GpuColumnVector.from(concatenatedColumn, field.dataType)
+        }
+        partitionColumns
+      }
     }
   }
 

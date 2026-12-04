@@ -453,7 +453,8 @@ object GpuOverrides extends Logging {
     listeners.clear()
   }
 
-  private def convertPartToGpuIfPossible(part: Partitioning, conf: RapidsConf): Partitioning = {
+  private[rapids] def convertPartToGpuIfPossible(
+      part: Partitioning, conf: RapidsConf): Partitioning = {
     part match {
       case _: GpuPartitioning => part
       case _ =>
@@ -807,13 +808,23 @@ object GpuOverrides extends Logging {
     new DataWritingCommandRule[INPUT](doWrap, desc, tag)
   }
 
+  private lazy val exprIdentityMap:
+      java.util.IdentityHashMap[Class[_], ExprRule[_ <: Expression]] = {
+    val m = new java.util.IdentityHashMap[Class[_], ExprRule[_ <: Expression]](
+      expressions.size * 2)
+    val it = expressions.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapExpr[INPUT <: Expression](
       expr: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): BaseExprMeta[INPUT] =
-    expressions.get(expr.getClass)
-      .map(r => r.wrap(expr, conf, parent, r).asInstanceOf[BaseExprMeta[INPUT]])
-      .getOrElse(new RuleNotFoundExprMeta(expr, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): BaseExprMeta[INPUT] = {
+    val r = exprIdentityMap.get(expr.getClass)
+    if (r != null) r.wrap(expr, conf, parent, r).asInstanceOf[BaseExprMeta[INPUT]]
+    else new RuleNotFoundExprMeta(expr, conf, parent)
+  }
 
   val jsonStructReadTypes: TypeSig = (TypeSig.STRUCT + TypeSig.ARRAY +
       TypeSig.STRING + TypeSig.integral + TypeSig.fp + TypeSig.DECIMAL_128 + TypeSig.BOOLEAN +
@@ -896,13 +907,22 @@ object GpuOverrides extends Logging {
         InSubqueryShims.exprs ++ RaiseErrorShim.exprs ++
         ExternalSource.exprRules ++ SparkShimImpl.getExprs
 
+  private lazy val scanIdentityMap:
+      java.util.IdentityHashMap[Class[_], ScanRule[_ <: Scan]] = {
+    val m = new java.util.IdentityHashMap[Class[_], ScanRule[_ <: Scan]](scans.size * 2)
+    val it = scans.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapScan[INPUT <: Scan](
       scan: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): ScanMeta[INPUT] =
-    scans.get(scan.getClass)
-      .map(r => r.wrap(scan, conf, parent, r).asInstanceOf[ScanMeta[INPUT]])
-      .getOrElse(new RuleNotFoundScanMeta(scan, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): ScanMeta[INPUT] = {
+    val r = scanIdentityMap.get(scan.getClass)
+    if (r != null) r.wrap(scan, conf, parent, r).asInstanceOf[ScanMeta[INPUT]]
+    else new RuleNotFoundScanMeta(scan, conf, parent)
+  }
 
   val commonScans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]] = Seq(
     GpuOverrides.scan[CSVScan](
@@ -915,13 +935,22 @@ object GpuOverrides extends Logging {
   lazy val scans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]] =
     commonScans ++ SparkShimImpl.getScans ++ ExternalSource.getScans
 
+  private lazy val partIdentityMap:
+      java.util.IdentityHashMap[Class[_], PartRule[_ <: Partitioning]] = {
+    val m = new java.util.IdentityHashMap[Class[_], PartRule[_ <: Partitioning]](parts.size * 2)
+    val it = parts.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapPart[INPUT <: Partitioning](
       part: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): PartMeta[INPUT] =
-    parts.get(part.getClass)
-      .map(r => r.wrap(part, conf, parent, r).asInstanceOf[PartMeta[INPUT]])
-      .getOrElse(new RuleNotFoundPartMeta(part, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): PartMeta[INPUT] = {
+    val r = partIdentityMap.get(part.getClass)
+    if (r != null) r.wrap(part, conf, parent, r).asInstanceOf[PartMeta[INPUT]]
+    else new RuleNotFoundPartMeta(part, conf, parent)
+  }
 
   private val commonParts : Map[Class[_ <: Partitioning], PartRule[_ <: Partitioning]] = Seq(
     part[HashPartitioning](
@@ -954,13 +983,23 @@ object GpuOverrides extends Logging {
   val parts : Map[Class[_ <: Partitioning], PartRule[_ <: Partitioning]] =
     commonParts ++ SparkShimImpl.getPartitionings
 
+  private lazy val writeCmdIdentityMap:
+      java.util.IdentityHashMap[Class[_], DataWritingCommandRule[_ <: DataWritingCommand]] = {
+    val m = new java.util.IdentityHashMap[
+      Class[_], DataWritingCommandRule[_ <: DataWritingCommand]](dataWriteCmds.size * 2)
+    val it = dataWriteCmds.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapDataWriteCmds[INPUT <: DataWritingCommand](
       writeCmd: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): DataWritingCommandMeta[INPUT] =
-    dataWriteCmds.get(writeCmd.getClass)
-      .map(r => r.wrap(writeCmd, conf, parent, r).asInstanceOf[DataWritingCommandMeta[INPUT]])
-      .getOrElse(new RuleNotFoundDataWritingCommandMeta(writeCmd, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): DataWritingCommandMeta[INPUT] = {
+    val r = writeCmdIdentityMap.get(writeCmd.getClass)
+    if (r != null) r.wrap(writeCmd, conf, parent, r).asInstanceOf[DataWritingCommandMeta[INPUT]]
+    else new RuleNotFoundDataWritingCommandMeta(writeCmd, conf, parent)
+  }
 
   val commonDataWriteCmds: Map[Class[_ <: DataWritingCommand],
       DataWritingCommandRule[_ <: DataWritingCommand]] = Seq(
@@ -984,13 +1023,23 @@ object GpuOverrides extends Logging {
     new RunnableCommandRule[INPUT](doWrap, desc, tag)
   }
 
+  private lazy val runCmdIdentityMap:
+      java.util.IdentityHashMap[Class[_], RunnableCommandRule[_ <: RunnableCommand]] = {
+    val m = new java.util.IdentityHashMap[
+      Class[_], RunnableCommandRule[_ <: RunnableCommand]](runnableCmds.size * 2)
+    val it = runnableCmds.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapRunnableCmd[INPUT <: RunnableCommand](
       cmd: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): RunnableCommandMeta[INPUT] =
-    runnableCmds.get(cmd.getClass)
-        .map(r => r.wrap(cmd, conf, parent, r).asInstanceOf[RunnableCommandMeta[INPUT]])
-        .getOrElse(new RuleNotFoundRunnableCommandMeta(cmd, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): RunnableCommandMeta[INPUT] = {
+    val r = runCmdIdentityMap.get(cmd.getClass)
+    if (r != null) r.wrap(cmd, conf, parent, r).asInstanceOf[RunnableCommandMeta[INPUT]]
+    else new RuleNotFoundRunnableCommandMeta(cmd, conf, parent)
+  }
 
   val commonRunnableCmds: Map[Class[_ <: RunnableCommand],
     RunnableCommandRule[_ <: RunnableCommand]] =
@@ -1005,13 +1054,22 @@ object GpuOverrides extends Logging {
       ExternalSource.runnableCmds ++
       SparkShimImpl.getRunnableCmds
 
+  private lazy val execIdentityMap:
+      java.util.IdentityHashMap[Class[_], ExecRule[_ <: SparkPlan]] = {
+    val m = new java.util.IdentityHashMap[Class[_], ExecRule[_ <: SparkPlan]](execs.size * 2)
+    val it = execs.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapPlan[INPUT <: SparkPlan](
       plan: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): SparkPlanMeta[INPUT]  =
-    execs.get(plan.getClass)
-      .map(r => r.wrap(plan, conf, parent, r).asInstanceOf[SparkPlanMeta[INPUT]])
-      .getOrElse(new RuleNotFoundSparkPlanMeta(plan, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): SparkPlanMeta[INPUT] = {
+    val r = execIdentityMap.get(plan.getClass)
+    if (r != null) r.wrap(plan, conf, parent, r).asInstanceOf[SparkPlanMeta[INPUT]]
+    else new RuleNotFoundSparkPlanMeta(plan, conf, parent)
+  }
 
   val commonExecs: Map[Class[_ <: SparkPlan], ExecRule[_ <: SparkPlan]] =
     GpuExecOverrides.rules.collect {
@@ -1031,10 +1089,141 @@ object GpuOverrides extends Logging {
     }
   }
 
+  private sealed trait PlanTagResult
+  private final case class PlanDisabled(reasons: Set[String]) extends PlanTagResult
+  private final case class PlanTagged(
+      wrap: SparkPlanMeta[SparkPlan],
+      optimizations: Seq[Optimization]) extends PlanTagResult
+
   def wrapAndTagPlan(plan: SparkPlan, conf: RapidsConf): SparkPlanMeta[SparkPlan] = {
     val wrap = GpuOverrides.wrapPlan(plan, conf, None)
     wrap.tagForGpu()
     wrap
+  }
+
+  /**
+   *  Determine whether query is running against Delta Lake _delta_log JSON files or
+   *  if Delta is doing stats collection that ends up hardcoding the use of AQE,
+   *  even though the AQE setting is disabled. To protect against the latter, we
+   *  check for a ScalaUDF using a tahoe.Snapshot function and if we ever see
+   *  an AdaptiveSparkPlan on a Spark version we don't expect, fallback to the
+   *  CPU for those plans.
+   *  Note that the Delta Lake delta log checkpoint parquet files are just inefficient
+   *  to have to copy the data to GPU and then back off after it does the scan on
+   *  Delta Table Checkpoint, so have the entire plan fallback to CPU at that point.
+   */
+  private val deltaLogCacheWithCkpt =
+    java.util.Collections.synchronizedMap(
+      new java.util.WeakHashMap[AnyRef, java.lang.Boolean]())
+  private val deltaLogCacheNoCkpt =
+    java.util.Collections.synchronizedMap(
+      new java.util.WeakHashMap[AnyRef, java.lang.Boolean]())
+
+  private def isDeltaLogPath(name: String, detectDeltaCheckpoint: Boolean): Boolean = {
+    if (!name.contains("/_delta_log/")) {
+      false
+    } else if (name.endsWith(".json")) {
+      true
+    } else {
+      detectDeltaCheckpoint && name.endsWith(".parquet") &&
+        new Path(name).getName().contains("checkpoint")
+    }
+  }
+
+  private def hasSnapshotUdf(e: Expression): Boolean = {
+    e match {
+      case udf: ScalaUDF =>
+        val cls = udf.function.getClass
+        val name = Option(cls.getCanonicalName).getOrElse(cls.getName)
+        if (name.contains("tahoe.Snapshot")) {
+          logDebug(s"Found ScalaUDF with tahoe.Snapshot: $udf, function class name is: $name")
+          return true
+        }
+      case _ =>
+    }
+    val ch = e.children
+    if (ch.nonEmpty) {
+      val it = ch.iterator
+      while (it.hasNext) {
+        if (hasSnapshotUdf(it.next())) return true
+      }
+    }
+    false
+  }
+
+  private def scanDeltaPlan(
+      node: SparkPlan,
+      detectDeltaCheckpoint: Boolean,
+      aqeSupported: Boolean): Boolean = {
+    node match {
+      case f: FileSourceScanExec if DeltaLakeUtils.isDatabricksDeltaLakeScan(f) =>
+        logDebug(s"Fallback for FileSourceScanExec with _databricks_internal: $f")
+        return true
+      case f: FileSourceScanExec =>
+        val cache = if (detectDeltaCheckpoint) deltaLogCacheWithCkpt else deltaLogCacheNoCkpt
+        val locKey: AnyRef = f.relation.location
+        val cached = cache.get(locKey)
+        if (cached != null) {
+          if (cached.booleanValue()) return true
+        } else {
+          val found = StaticPartitionShims.getStaticPartitions(f.relation).map { parts =>
+            parts.exists { part =>
+              SparkShimImpl.getPartitionFiles(part).exists(pf =>
+                isDeltaLogPath(pf.filePath.toString, detectDeltaCheckpoint))
+            }
+          }.getOrElse {
+            f.relation.location.rootPaths.exists(p =>
+              isDeltaLogPath(p.toString, detectDeltaCheckpoint))
+          }
+          if (found) {
+            logDebug(s"Fallback for FileSourceScanExec delta log: $f")
+          }
+          cache.put(locKey, java.lang.Boolean.valueOf(found))
+          if (found) return true
+        }
+      case rdd: RDDScanExec =>
+        val n = if (rdd.inputRDD != null) rdd.inputRDD.name else null
+        if (n != null &&
+            (n.startsWith("Delta Table State") || n.startsWith("Delta Table Checkpoint")) &&
+            n.endsWith("/_delta_log")) {
+          logDebug(s"Fallback for RDDScanExec delta log: $rdd")
+          return true
+        }
+      case aqe: AdaptiveSparkPlanExec if !aqeSupported =>
+        logDebug(s"AdaptiveSparkPlanExec found on unsupported Spark Version: $aqe")
+        return true
+      case project: ProjectExec if !aqeSupported =>
+        val it = project.expressions.iterator
+        while (it.hasNext) {
+          if (hasSnapshotUdf(it.next())) {
+            logDebug(s"Project with Snapshot ScalaUDF: $project")
+            return true
+          }
+        }
+      case mp: MapPartitionsExec if mp.func.toString.contains(".tahoe.Snapshot") =>
+        return true
+      case _ =>
+    }
+    val children = node.children
+    if (children.nonEmpty) {
+      val it = children.iterator
+      while (it.hasNext) {
+        if (scanDeltaPlan(it.next(), detectDeltaCheckpoint, aqeSupported)) return true
+      }
+    }
+    val subqs = node.subqueries
+    if (subqs.nonEmpty) {
+      val it = subqs.iterator
+      while (it.hasNext) {
+        if (scanDeltaPlan(it.next(), detectDeltaCheckpoint, aqeSupported)) return true
+      }
+    }
+    false
+  }
+
+  def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean = {
+    val aqeSupported = AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf)
+    scanDeltaPlan(plan, detectDeltaCheckpoint, aqeSupported)
   }
 
   private def doConvertPlan(wrap: SparkPlanMeta[SparkPlan], conf: RapidsConf,
@@ -1213,14 +1402,14 @@ object GpuOverrideUtil extends Logging {
   }
 
   def tryOverride(fn: SparkPlan => SparkPlan): SparkPlan => SparkPlan = { plan =>
-    val planOriginal = plan.clone()
     val failOnError = TEST_CONF.get(plan.conf) || !SUPPRESS_PLANNING_FAILURE.get(plan.conf)
+    val fallbackPlan = if (failOnError) None else Some(plan.clone())
     try {
       fn(plan)
     } catch {
-      case NonFatal(t) if !failOnError =>
+      case NonFatal(t) if fallbackPlan.isDefined =>
         logWarning("Failed to apply GPU overrides, falling back on the original plan: " + t, t)
-        planOriginal
+        fallbackPlan.get
       case fatal: Throwable =>
         logError("Encountered an exception applying GPU overrides " + fatal, fatal)
         throw fatal
@@ -1240,7 +1429,7 @@ case class GpuQueryStagePrepOverrides(sparkSession: SparkSession)
       GpuTransitionOverrides.tagAqeQueryStageExchanges(plan)
       // Note that we disregard the GPU plan returned here and instead rely on side effects of
       // tagging the underlying SparkPlan.
-      GpuOverrides().applyWithContext(plan, Some("AQE Query Stage Prep"))
+      GpuOverrides().applyTagOnly(plan)
       // return the original plan which is now modified as a side-effect of invoking GpuOverrides
       plan
     }(sparkPlan)
@@ -1253,11 +1442,14 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
   // gets called once for each query stage (where a query stage is an `Exchange`).
   override def apply(sparkPlan: SparkPlan): SparkPlan =
     GpuOverrideUtil.withActiveSession(sparkSession) {
-      applyWithContext(sparkPlan, None)
+      GpuOverrideUtil.tryOverride { plan =>
+        applyWithContext(plan, None)
+      }(sparkPlan)
     }
 
-  def applyWithContext(sparkPlan: SparkPlan, context: Option[String]): SparkPlan =
-      GpuOverrideUtil.tryOverride { plan =>
+  private[rapids] def applyWithContext(
+      plan: SparkPlan,
+      context: Option[String]): SparkPlan = {
     val conf = new RapidsConf(plan.conf)
     if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
       GpuOverrides.logDuration(conf.shouldExplain,
@@ -1281,114 +1473,113 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     } else {
       plan
     }
-  }(sparkPlan)
+  }
 
   private def updateForAdaptivePlan(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
-    if (plan.conf.adaptiveExecutionEnabled) {
-      // AQE can cause Spark to inject undesired CPU shuffles into the plan because GPU and CPU
-      // distribution expressions are not semantically equal.
-      var newPlan = GpuOverrides.removeExtraneousShuffles(plan, conf)
+    if (!plan.conf.adaptiveExecutionEnabled) return plan
+    val doReuseFixup = conf.isAqeExchangeReuseFixupEnabled && plan.conf.exchangeReuseEnabled
 
-      // Some Spark implementations are caching CPU exchanges for reuse which can be problematic
-      // when the RAPIDS Accelerator replaces the original exchange.
-      if (conf.isAqeExchangeReuseFixupEnabled && plan.conf.exchangeReuseEnabled) {
-        newPlan = GpuOverrides.fixupCpuReusedExchanges(newPlan)
+    def outputTypesMatch(a: Seq[Attribute], b: Seq[Attribute]): Boolean = {
+      val len = a.length
+      if (len != b.length) return false
+      var i = 0
+      while (i < len) {
+        if (a(i).dataType != b(i).dataType) return false
+        i += 1
       }
-
-      // AQE can cause ReusedExchangeExec instance to cache the wrong aggregation buffer type
-      // compared to the desired buffer type from a reused GPU shuffle.
-      GpuOverrides.fixupReusedExchangeOutputs(newPlan)
-    } else {
-      plan
+      true
     }
-  }
 
-  /**
-   *  Determine whether query is running against Delta Lake _delta_log JSON files or
-   *  if Delta is doing stats collection that ends up hardcoding the use of AQE,
-   *  even though the AQE setting is disabled. To protect against the latter, we
-   *  check for a ScalaUDF using a tahoe.Snapshot function and if we ever see
-   *  an AdaptiveSparkPlan on a Spark version we don't expect, fallback to the
-   *  CPU for those plans.
-   *  Note that the Delta Lake delta log checkpoint parquet files are just inefficient
-   *  to have to copy the data to GPU and then back off after it does the scan on
-   *  Delta Table Checkpoint, so have the entire plan fallback to CPU at that point.
-   */
-  def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean = {
-    val deltaLogScans = PlanUtils.findOperators(plan, {
-      case f: FileSourceScanExec if DeltaLakeUtils.isDatabricksDeltaLakeScan(f) =>
-        logDebug(s"Fallback for FileSourceScanExec with _databricks_internal: $f")
-        true
-      case f: FileSourceScanExec =>
-        val checkDeltaFunc = (name: String) => if (detectDeltaCheckpoint) {
-          name.contains("/_delta_log/") && (name.endsWith(".json") ||
-            (name.endsWith(".parquet") && new Path(name).getName().contains("checkpoint")))
-        } else {
-          name.contains("/_delta_log/") && name.endsWith(".json")
-        }
-
-        // example filename: "file:/tmp/delta-table/_delta_log/00000000000000000000.json"
-        val found = StaticPartitionShims.getStaticPartitions(f.relation).map { parts =>
-          parts.exists { part =>
-            SparkShimImpl.getPartitionFiles(part).exists(partFile =>
-              checkDeltaFunc(partFile.filePath.toString))
-          }
-        }.getOrElse {
-          f.relation.location.rootPaths.exists { path =>
-            checkDeltaFunc(path.toString)
-          }
-        }
-        if (found) {
-          logDebug(s"Fallback for FileSourceScanExec delta log: $f")
-        }
-        found
-      case rdd: RDDScanExec =>
-        // example rdd name: "Delta Table State #1 - file:///tmp/delta-table/_delta_log" or
-        // "Scan ExistingRDD Delta Table Checkpoint with Stats #1 -
-        // file:///tmp/delta-table/_delta_log"
-        val found = rdd.inputRDD != null &&
-          rdd.inputRDD.name != null &&
-          (rdd.inputRDD.name.startsWith("Delta Table State")
-            || rdd.inputRDD.name.startsWith("Delta Table Checkpoint")) &&
-          rdd.inputRDD.name.endsWith("/_delta_log")
-        if (found) {
-          logDebug(s"Fallback for RDDScanExec delta log: $rdd")
-        }
-        found
-      case aqe: AdaptiveSparkPlanExec if
-        !AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf) =>
-        logDebug(s"AdaptiveSparkPlanExec found on unsupported Spark Version: $aqe")
-        true
-      case project: ProjectExec if
-        !AQEUtils.isAdaptiveExecutionSupportedInSparkVersion(plan.conf) =>
-        val foundExprs = project.expressions.flatMap { e =>
-          PlanUtils.findExpressions(e, {
-            case udf: ScalaUDF =>
-              val functionClass = udf.function.getClass
-              val functionClassName = Option(functionClass.getCanonicalName)
-                .getOrElse(functionClass.getName)
-              val contains = functionClassName.contains("tahoe.Snapshot")
-              if (contains) {
-                logDebug(s"Found ScalaUDF with tahoe.Snapshot: $udf," +
-                  s" function class name is: $functionClassName")
+    def transformBottomUp(node: SparkPlan): SparkPlan = {
+      val children = node.children
+      val n = children.length
+      var cur = node
+      if (n == 1) {
+        val oldC = children.head
+        val newC = transformBottomUp(oldC)
+        if (newC ne oldC) cur = node.withNewChildren(Array(newC))
+      } else if (n > 1) {
+        var newChildren: Array[SparkPlan] = null
+        var i = 0
+        while (i < n) {
+          val oldC = children(i)
+          val newC = transformBottomUp(oldC)
+          if (newC ne oldC) {
+            if (newChildren == null) {
+              newChildren = new Array[SparkPlan](n)
+              var j = 0
+              while (j < i) {
+                newChildren(j) = children(j)
+                j += 1
               }
-              contains
-            case _ => false
-          })
+            }
+            newChildren(i) = newC
+          } else if (newChildren != null) {
+            newChildren(i) = oldC
+          }
+          i += 1
         }
-        if (foundExprs.nonEmpty) {
-          logDebug(s"Project with Snapshot ScalaUDF: $project")
-        }
-        foundExprs.nonEmpty
-      case mp: MapPartitionsExec if mp.func.toString.contains(".tahoe.Snapshot") =>
-        true
-      case _ =>
-        false
-    })
-    deltaLogScans.nonEmpty
+        if (newChildren != null) cur = node.withNewChildren(newChildren)
+      }
+      cur match {
+        case cpuShuffle: ShuffleExchangeExec =>
+          cpuShuffle.child match {
+            case sqse: ShuffleQueryStageExec =>
+              GpuTransitionOverrides.getNonQueryStagePlan(sqse) match {
+                case gpuShuffle: GpuShuffleExchangeExecBase =>
+                  val converted = GpuOverrides.convertPartToGpuIfPossible(
+                    cpuShuffle.outputPartitioning, conf)
+                  if (converted == gpuShuffle.outputPartitioning) sqse else cpuShuffle
+                case _ => cpuShuffle
+              }
+            case _ => cpuShuffle
+          }
+        case bqse: BroadcastQueryStageExec if doReuseFixup =>
+          bqse.plan match {
+            case ReusedExchangeExec(output, b: BroadcastExchangeExec) =>
+              val cpuCanonical = b.canonicalized.asInstanceOf[BroadcastExchangeExec]
+              ExchangeMappingCache.findGpuExchangeReplacement(cpuCanonical) match {
+                case Some(g) =>
+                  SparkShimImpl.newBroadcastQueryStageExec(bqse, ReusedExchangeExec(output, g))
+                case None => bqse
+              }
+            case _ => bqse
+          }
+        case sqse: ShuffleQueryStageExec =>
+          sqse.plan match {
+            case ReusedExchangeExec(output, gsee: GpuShuffleExchangeExecBase)
+                if !outputTypesMatch(output, gsee.output) =>
+              val out = sqse.plan.output
+              val gOut = gsee.output
+              val len = out.length
+              val newOutput = new Array[Attribute](len)
+              var i = 0
+              while (i < len) {
+                val c = out(i)
+                val g = gOut(i)
+                assert(c.isInstanceOf[AttributeReference] && g.isInstanceOf[AttributeReference],
+                  s"Expected AttributeReference but found $c and $g")
+                newOutput(i) = AttributeReference(
+                  c.name, g.dataType, c.nullable, c.metadata)(c.exprId, c.qualifier)
+                i += 1
+              }
+              AQEUtils.newReuseInstance(sqse, newOutput)
+            case _ => sqse
+          }
+        case other => other
+      }
+    }
+
+    transformBottomUp(plan)
   }
 
-  private def applyOverrides(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+  /** Delegates to `GpuOverrides.isDeltaLakeMetadataQuery` on the companion object. */
+  def isDeltaLakeMetadataQuery(plan: SparkPlan, detectDeltaCheckpoint: Boolean): Boolean =
+    GpuOverrides.isDeltaLakeMetadataQuery(plan, detectDeltaCheckpoint)
+
+  private def tagPlanForOverrides(
+      plan: SparkPlan,
+      conf: RapidsConf): GpuOverrides.PlanTagResult = {
     val wrap = GpuOverrides.wrapAndTagPlan(plan, conf)
     val detectDeltaCheckpoint = conf.isDetectDeltaCheckpointQueries
     if (conf.isDetectDeltaLogQueries && isDeltaLakeMetadataQuery(plan, detectDeltaCheckpoint)) {
@@ -1396,30 +1587,52 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
     }
     val reasonsToNotReplaceEntirePlan = wrap.getReasonsNotToReplaceEntirePlan
     if (conf.allowDisableEntirePlan && reasonsToNotReplaceEntirePlan.nonEmpty) {
-      if (conf.shouldExplain) {
-        logWarning("Can't replace any part of this plan due to: " +
-            s"${reasonsToNotReplaceEntirePlan.mkString(",")}")
-      }
-      plan
+      GpuOverrides.PlanDisabled(reasonsToNotReplaceEntirePlan)
     } else {
       val optimizations = GpuOverrides.getOptimizations(wrap, conf)
       wrap.runAfterTagRules()
-      if (conf.shouldExplain) {
-        wrap.tagForExplain()
-        val explain = wrap.explain(conf.shouldExplainAll)
-        if (explain.nonEmpty) {
-          logWarning(s"\n$explain")
-          if (conf.optimizerShouldExplainAll && optimizations.nonEmpty) {
-            logWarning(s"Cost-based optimizations applied:\n${optimizations.mkString("\n")}")
+      GpuOverrides.PlanTagged(wrap, optimizations)
+    }
+  }
+
+  private[rapids] def applyTagOnly(plan: SparkPlan): Unit = {
+    val conf = new RapidsConf(plan.conf)
+    if (conf.isSqlEnabled && conf.isSqlExecuteOnGPU) {
+      var updatedPlan = updateForAdaptivePlan(plan, conf)
+      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+      tagPlanForOverrides(updatedPlan, conf)
+    } else if (conf.isSqlEnabled && conf.isSqlExplainOnlyEnabled) {
+      var updatedPlan = updateForAdaptivePlan(plan, conf)
+      updatedPlan = SparkShimImpl.applyShimPlanRules(updatedPlan, conf)
+      GpuOverrides.explainCatalystSQLPlan(updatedPlan, conf)
+    }
+  }
+
+  private def applyOverrides(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
+    tagPlanForOverrides(plan, conf) match {
+      case GpuOverrides.PlanDisabled(reasonsToNotReplaceEntirePlan) =>
+        if (conf.shouldExplain) {
+          logWarning("Can't replace any part of this plan due to: " +
+              s"${reasonsToNotReplaceEntirePlan.mkString(",")}")
+        }
+        plan
+      case GpuOverrides.PlanTagged(wrap, optimizations) =>
+        if (conf.shouldExplain) {
+          wrap.tagForExplain()
+          val explain = wrap.explain(conf.shouldExplainAll)
+          if (explain.nonEmpty) {
+            logWarning(s"\n$explain")
+            if (conf.optimizerShouldExplainAll && optimizations.nonEmpty) {
+              logWarning(s"Cost-based optimizations applied:\n${optimizations.mkString("\n")}")
+            }
           }
         }
-      }
-      val convertedPlan = GpuOverrides.doConvertPlan(wrap, conf, optimizations)
-      if (conf.isTagLoreIdEnabled) {
-        GpuLore.tagForLore(convertedPlan, conf)
-      } else {
-        convertedPlan
-      }
+        val convertedPlan = GpuOverrides.doConvertPlan(wrap, conf, optimizations)
+        if (conf.isTagLoreIdEnabled) {
+          GpuLore.tagForLore(convertedPlan, conf)
+        } else {
+          convertedPlan
+        }
     }
   }
 }

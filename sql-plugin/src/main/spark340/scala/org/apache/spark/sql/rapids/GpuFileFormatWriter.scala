@@ -152,7 +152,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
 
     val description = new GpuWriteJobDescription(
       uuid = UUID.randomUUID.toString,
-      serializableHadoopConf = new SerializableConfiguration(job.getConfiguration),
+      rawSerializableHadoopConf = new SerializableConfiguration(job.getConfiguration),
       outputWriterFactory = outputWriterFactory,
       allColumns = finalOutputSpec.outputColumns,
       dataColumns = dataColumns,
@@ -249,6 +249,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
       if (projectList.nonEmpty) GpuProjectExec(projectList, plan)() else plan
     }
 
+    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(sparkSession.sparkContext) {
     writeAndCommit(job, description, committer) {
       val (rdd, concurrentOutputWriterSpec) = if (orderingMatched) {
         (empty2NullPlan.executeColumnar(), None)
@@ -312,7 +313,8 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
       }
       // distinct: a reused descendant reached via multiple GpuExec roots must be
       // excluded once, not once per path (double-exclusion would under-count).
-      val excludeMetrics = collectExcludeMetrics(plan, Set.empty).distinct
+      val excludeMetrics = collectExcludeMetrics(plan, Set.empty)
+        .filter(_ ne NoopMetric).distinct
 
       // SPARK-41448 map reduce job IDs need to consistent across attempts for correctness
       val jobTrackerID = SparkHadoopWriterUtils.createJobTrackerID(new Date())
@@ -338,6 +340,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
           ret(index) = res
         })
       ret
+    }
     }
   }
 
@@ -381,6 +384,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
     val committer = writeFilesSpec.committer
     val description = writeFilesSpec.description
 
+    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(session.sparkContext) {
     writeAndCommit(job, description, committer) {
       // columnar write
       val rdd = planForWrites.executeColumnarWrite(writeFilesSpec)
@@ -401,6 +405,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
           ret(index) = writeTaskResult
         })
       ret
+    }
     }
   }
 
@@ -449,8 +454,9 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
 
     // Set up the attempt context required to use in the output committer.
     val taskAttemptContext: TaskAttemptContext = {
-      // Set up the configuration object
-      val hadoopConf = description.serializableHadoopConf.value
+      // Clone the configuration before setting task-specific properties so shared broadcast
+      // configurations are never mutated concurrently across tasks.
+      val hadoopConf = new Configuration(description.serializableHadoopConf.value)
       hadoopConf.set("mapreduce.job.id", jobId.toString)
       hadoopConf.set("mapreduce.task.id", taskAttemptId.getTaskID.toString)
       hadoopConf.set("mapreduce.task.attempt.id", taskAttemptId.toString)

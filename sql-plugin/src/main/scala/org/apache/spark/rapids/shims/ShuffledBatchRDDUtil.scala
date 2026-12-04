@@ -41,8 +41,33 @@ object ShuffledBatchRDDUtil {
     partition.asInstanceOf[ShuffledBatchRDDPartition].spec match {
       case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
         // TODO order by partition size.
-        startReducerIndex.until(endReducerIndex).flatMap { reducerIndex =>
-          tracker.getPreferredLocationsForShuffle(dependency, reducerIndex)
+        val span = endReducerIndex - startReducerIndex
+        if (span <= 0) {
+          Nil
+        } else if (span == 1) {
+          tracker.getPreferredLocationsForShuffle(dependency, startReducerIndex)
+        } else {
+          val stride = if (span > 16) (span + 15) / 16 else 1
+          val seen = new java.util.LinkedHashSet[String](8)
+          var r = startReducerIndex
+          while (r < endReducerIndex) {
+            val locs = tracker.getPreferredLocationsForShuffle(dependency, r)
+            val it = locs.iterator
+            while (it.hasNext) {
+              seen.add(it.next())
+            }
+            r += stride
+          }
+          if (seen.isEmpty) {
+            Nil
+          } else {
+            val res = new scala.collection.mutable.ArrayBuffer[String](seen.size())
+            val it = seen.iterator()
+            while (it.hasNext) {
+              res += it.next()
+            }
+            res.toSeq
+          }
         }
 
       case PartialReducerPartitionSpec(_, startMapIndex, endMapIndex, _) =>

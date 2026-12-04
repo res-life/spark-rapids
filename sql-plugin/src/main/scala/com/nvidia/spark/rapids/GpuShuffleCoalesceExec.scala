@@ -22,7 +22,7 @@ import java.util.concurrent.{Future, TimeUnit}
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 
-import ai.rapids.cudf.{DeviceMemoryBuffer, HostMemoryBuffer, JCudfSerialization,
+import ai.rapids.cudf.{Cuda, DeviceMemoryBuffer, HostMemoryBuffer, JCudfSerialization,
   MemoryBuffer, NvtxColor, NvtxRange}
 import ai.rapids.cudf.JCudfSerialization.HostConcatResult
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types.DataType
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 
 /**
  * A pair of buffers used for kudo serialization format.
@@ -73,7 +73,6 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
   extends ShimUnaryExecNode with GpuExec {
 
   import GpuMetric._
-  import GpuShuffleCoalesceUtils._
 
   override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
@@ -101,10 +100,24 @@ case class GpuShuffleCoalesceExec(child: SparkPlan, targetBatchByteSize: Long)
     val dataTypes = GpuColumnVector.extractTypes(schema)
     val readOption = CoalesceReadOption(conf)
 
-    child.executeColumnar().mapPartitions { iter =>
-      getGpuShuffleCoalesceIterator(iter, targetSize, dataTypes,
-        readOption, metricsMap)
-    }
+    GpuShuffleCoalesceRddHelper.executeShuffleCoalesceRdd(
+      child.executeColumnar(), targetSize, dataTypes, readOption, metricsMap)
+  }
+}
+
+private[rapids] object GpuShuffleCoalesceRddHelper {
+  def executeShuffleCoalesceRdd(
+      rdd: RDD[ColumnarBatch],
+      targetSize: Long,
+      dataTypes: Array[DataType],
+      readOption: CoalesceReadOption,
+      metricsMap: Map[String, GpuMetric]): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+        GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
+          iter, targetSize, dataTypes, readOption, metricsMap)
+      })
   }
 }
 
@@ -275,6 +288,7 @@ object GpuShuffleCoalesceUtils {
     assert(cb.numCols() == 1)
     cb.column(0) match {
       case col: KudoSerializedTableColumn => col.spillableKudoTable.length
+      case col: GpuCompTableColumn => col.compBytes.toLong
       case serCol: SerializedTableColumn => {
         val hmb = serCol.hostBuffer
         if (hmb != null) hmb.getLength else 0L
@@ -391,8 +405,32 @@ class KudoTableOperator(kudo: Option[KudoSerializer], readOption: CoalesceReadOp
 }
 
 
+class KudoStagedHostBatch(
+    val combinedHost: HostMemoryBuffer,
+    val dataLen: Long,
+    val offsetsPos: Long,
+    val offsets: Array[Long],
+    val startIdx: Int,
+    val endIdx: Int,
+    val targetSize: AutoCloseableTargetSize) extends AutoCloseable {
+  def numTables: Int = endIdx - startIdx
+  def isFullSlice: Boolean = startIdx == 0 && endIdx == offsets.length - 1
+  def subDataStart: Long = offsets(startIdx)
+  def subDataLen: Long = offsets(endIdx) - offsets(startIdx)
+
+  override def close(): Unit = {
+    try {
+      combinedHost.close()
+    } finally {
+      targetSize.close()
+    }
+  }
+}
+
 class KudoGpuTableOperator(dataTypes: Array[DataType])
   extends SerializedTableOperator[KudoSerializedTableColumn, ColumnarBatch] {
+
+  private lazy val cachedSchema = if (dataTypes.nonEmpty) GpuColumnVector.from(dataTypes) else null
 
   override def getDataLen(column: KudoSerializedTableColumn): Long =
     column.spillableKudoTable.header
@@ -402,6 +440,108 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
     column.spillableKudoTable.header
       .getNumRows
 
+  /** Stage headers, table bytes, and offsets into one pinned buffer OUTSIDE GpuSemaphore. */
+  def stageToHost(
+      columns: Array[KudoSerializedTableColumn],
+      targetBatchByteSize: Long,
+      minSplitSize: Long): KudoStagedHostBatch = {
+    val n = columns.length
+    val offsets = new Array[Long](n + 1)
+    var dataBufSize = 0L
+    var i = 0
+    while (i < n) {
+      val hdr = columns(i).spillableKudoTable.header
+      offsets(i) = dataBufSize
+      dataBufSize += hdr.getSerializedSize + hdr.getTotalDataLen
+      i += 1
+    }
+    offsets(n) = dataBufSize
+    val alignedDataLen = (dataBufSize + 7L) & ~7L
+    val offsetsBufSize = 8L * (n + 1)
+    val totalBytes = alignedDataLen + offsetsBufSize
+
+    val combinedHost = withRetryNoSplit[HostMemoryBuffer] {
+      HostMemoryBuffer.allocate(totalBytes)
+    }
+    closeOnExcept(combinedHost) { _ =>
+      var j = 0
+      while (j < n) {
+        val skt = columns(j).spillableKudoTable
+        val baseOff = offsets(j)
+        combinedHost.setLong(alignedDataLen + j * 8L, baseOff)
+        skt.header.writeTo(combinedHost, baseOff)
+        skt.materializeInto(combinedHost, baseOff + skt.header.getSerializedSize)
+        j += 1
+      }
+      combinedHost.setLong(alignedDataLen + n * 8L, dataBufSize)
+      val targetSizeWrapper =
+        AutoCloseableTargetSize(targetBatchByteSize, minSplitSize, dataBufSize)
+      new KudoStagedHostBatch(
+        combinedHost, dataBufSize, alignedDataLen, offsets, 0, n, targetSizeWrapper)
+    }
+  }
+
+  /** Transfer pre-staged pinned host buffer to GPU in ONE async DMA and assemble on GPU. */
+  def assembleStagedOnGpu(staged: KudoStagedHostBatch): ColumnarBatch = {
+    if (staged.isFullSlice) {
+      withResource(DeviceMemoryBuffer.allocate(staged.combinedHost.getLength)) { combinedDev =>
+        combinedDev.copyFromHostBufferAsync(staged.combinedHost, Cuda.DEFAULT_STREAM)
+        val offsetsBufSize = 8L * (staged.numTables + 1)
+        val result = withResource(combinedDev.slice(0L, staged.dataLen)) { dataDev =>
+          withResource(combinedDev.slice(staged.offsetsPos, offsetsBufSize)) { offsetsDev =>
+            withResource(KudoGpuSerializer.assembleFromDeviceRaw(
+                cachedSchema, dataDev, offsetsDev)) { table =>
+              GpuColumnVector.from(table, dataTypes)
+            }
+          }
+        }
+        // Ensure async H2D from staged.combinedHost completed before caller may close host buffer
+        Cuda.DEFAULT_STREAM.sync()
+        result
+      }
+    } else {
+      val subStart = staged.subDataStart
+      val subLen = staged.subDataLen
+      val n = staged.numTables
+      val alignedSubLen = (subLen + 7L) & ~7L
+      val offsetsBufSize = 8L * (n + 1)
+      withResource(HostMemoryBuffer.allocate(offsetsBufSize)) { subOffsetsHost =>
+        var i = 0
+        while (i <= n) {
+          subOffsetsHost.setLong(i * 8L, staged.offsets(staged.startIdx + i) - subStart)
+          i += 1
+        }
+        copyAndAssembleSubBatch(staged.combinedHost, subOffsetsHost,
+          subStart, subLen, alignedSubLen, offsetsBufSize)
+      }
+    }
+  }
+
+  private def copyAndAssembleSubBatch(
+      combinedHost: HostMemoryBuffer,
+      subOffsetsHost: HostMemoryBuffer,
+      subStart: Long,
+      subLen: Long,
+      alignedSubLen: Long,
+      offsetsBufSize: Long): ColumnarBatch = {
+    withResource(DeviceMemoryBuffer.allocate(alignedSubLen + offsetsBufSize)) { combinedDev =>
+      withResource(combinedHost.slice(subStart, subLen)) { subDataHost =>
+        val (dataDev, offsetsDev) = (combinedDev.slice(0L, subLen),
+          combinedDev.slice(alignedSubLen, offsetsBufSize))
+        withResource(Array(dataDev, offsetsDev)) { _ =>
+          dataDev.copyFromHostBufferAsync(subDataHost, Cuda.DEFAULT_STREAM)
+          offsetsDev.copyFromHostBufferAsync(subOffsetsHost, Cuda.DEFAULT_STREAM)
+          val result = withResource(KudoGpuSerializer.assembleFromDeviceRaw(
+              cachedSchema, dataDev, offsetsDev)) { table =>
+            GpuColumnVector.from(table, dataTypes)
+          }
+          Cuda.DEFAULT_STREAM.sync()
+          result
+        }
+      }
+    }
+  }
+
   override def concat(columns: Array[KudoSerializedTableColumn]): ColumnarBatch = {
     require(columns.nonEmpty, "no tables to be concatenated")
     val numCols = columns.head.spillableKudoTable.header.getNumColumns
@@ -409,43 +549,8 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       val totalRowsNum = columns.map(getNumRows).sum
       new ColumnarBatch(Array.empty, totalRowsNum)
     } else {
-      // Each spilled table is copied straight into the staging buffer rather
-      // than being materialized into a host buffer of its own first. That is
-      // one host allocation per batch instead of one per table, and every
-      // pinned allocation serializes on a single lock.
-      val spillables = columns.map(_.spillableKudoTable)
-      val dataBufSize = spillables.foldLeft(0L) { (acc, skt) =>
-        acc + skt.header.getTotalDataLen + skt.header.getSerializedSize
-      }
-      val offsetsBufSize = 8L * (spillables.length + 1)
-      val dataHostBuf = HostMemoryBuffer.allocate(dataBufSize)
-      val hostBuffers = closeOnExcept(dataHostBuf) { _ =>
-        KudoBuffers(dataHostBuf, HostMemoryBuffer.allocate(offsetsBufSize))
-      }
-      withResource(hostBuffers) { case KudoBuffers(dataHost, offsetsHost) =>
-        var currentOffset = 0L
-        spillables.zipWithIndex.foreach { case (skt, i) =>
-          offsetsHost.setLong(i * 8L, currentOffset)
-          skt.header.writeTo(dataHost, currentOffset)
-          currentOffset += skt.header.getSerializedSize
-          skt.materializeInto(dataHost, currentOffset)
-          currentOffset += skt.header.getTotalDataLen
-        }
-        offsetsHost.setLong(spillables.length * 8L, currentOffset)
-        val dataDevBuf = DeviceMemoryBuffer.allocate(dataHost.getLength)
-        val devBuffers = closeOnExcept(dataDevBuf) { _ =>
-          KudoBuffers(dataDevBuf, DeviceMemoryBuffer.allocate(offsetsHost.getLength))
-        }
-        withResource(devBuffers) { case KudoBuffers(dataDev, offsetsDev) =>
-          dataDev.copyFromHostBuffer(dataHost)
-          offsetsDev.copyFromHostBuffer(offsetsHost)
-
-          val schema = GpuColumnVector.from(dataTypes)
-          withResource(KudoGpuSerializer.assembleFromDeviceRaw(
-              schema, dataDev, offsetsDev)) { table =>
-            GpuColumnVector.from(table, dataTypes)
-          }
-        }
+      withResource(stageToHost(columns, Long.MaxValue, 10L * 1024 * 1024)) { staged =>
+        assembleStagedOnGpu(staged)
       }
     }
   }
@@ -849,6 +954,37 @@ class KudoHostShuffleCoalesceIterator(
   }
 }
 
+/** Unified table operator dispatching KudoSerializedTableColumn vs GpuCompTableColumn. */
+final class KudoOrGpuCompTableOperator(
+    val kudoOp: KudoGpuTableOperator,
+    dataTypes: Array[DataType]) extends SerializedTableOperator[ColumnVector, ColumnarBatch] {
+  override def getDataLen(col: ColumnVector): Long = col match {
+    case k: KudoSerializedTableColumn => kudoOp.getDataLen(k)
+    case g: GpuCompTableColumn => g.estUncompressedBytes
+    case other => throw new IllegalStateException(s"Unexpected column type: ${other.getClass}")
+  }
+
+  override def getNumRows(col: ColumnVector): Int = col match {
+    case k: KudoSerializedTableColumn => kudoOp.getNumRows(k)
+    case g: GpuCompTableColumn => g.numRows
+    case other => throw new IllegalStateException(s"Unexpected column type: ${other.getClass}")
+  }
+
+  override def concat(columns: Array[ColumnVector]): ColumnarBatch = {
+    require(columns.nonEmpty, "no tables to be concatenated")
+    columns(0) match {
+      case _: KudoSerializedTableColumn =>
+        kudoOp.concat(columns.map(_.asInstanceOf[KudoSerializedTableColumn]))
+      case _: GpuCompTableColumn =>
+        val gcols = columns.map(_.asInstanceOf[GpuCompTableColumn])
+        withResource(GpuCompShuffleSupport.stageCompressedToHost(gcols, dataTypes)) { staged =>
+          GpuCompShuffleSupport.decompressStagedOnGpu(staged, dataTypes)
+        }
+      case other => throw new IllegalStateException(s"Unexpected column type: ${other.getClass}")
+    }
+  }
+}
+
 class KudoGpuShuffleCoalesceIterator(
     iter: Iterator[ColumnarBatch],
     targetBatchSize: Long,
@@ -860,19 +996,146 @@ class KudoGpuShuffleCoalesceIterator(
     readOption: CoalesceReadOption,
     minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
     )
-  extends GpuCoalesceIteratorBase[KudoSerializedTableColumn](iter,
+  extends GpuCoalesceIteratorBase[ColumnVector](iter,
     targetBatchSize, concatTimeMetric, inputBatchesMetric, inputRowsMetric,
     readThrottlingMetric, readOption.useAsync, minSplitSize) {
 
-  override protected val tableOperator:
-    SerializedTableOperator[KudoSerializedTableColumn, ColumnarBatch] =
-    new KudoGpuTableOperator(dataTypes)
+  private val kudoGpuOp = new KudoGpuTableOperator(dataTypes)
 
-  // Create the byte-size-based split policy after tableOperator is initialized
+  override protected val tableOperator:
+    SerializedTableOperator[ColumnVector, ColumnarBatch] =
+    new KudoOrGpuCompTableOperator(kudoGpuOp, dataTypes)
+
+  override protected def canAddToBatch(nextTable: ColumnVector): Boolean = {
+    if (!serializedTables.isEmpty &&
+        (serializedTables.peekFirst().getClass ne nextTable.getClass)) {
+      false
+    } else {
+      super.canAddToBatch(nextTable)
+    }
+  }
+
   override protected val splitPolicy: Option[
-      CloseableTableSeqWithTargetSize[KudoSerializedTableColumn] =>
-      Seq[CloseableTableSeqWithTargetSize[KudoSerializedTableColumn]]] = {
+      CloseableTableSeqWithTargetSize[ColumnVector] =>
+      Seq[CloseableTableSeqWithTargetSize[ColumnVector]]] = {
     Some(GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(tableOperator, minSplitSizeForRetry))
+  }
+
+  private val stagedSplitPolicy: KudoStagedHostBatch => Seq[KudoStagedHostBatch] = { staged =>
+    if (staged.numTables <= 1) {
+      throw new com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM(
+        s"GPU OutOfMemory: a KudoStagedHostBatch of ${staged.numTables} table(s) cannot be split!")
+    }
+    val newTargetSize = splitTargetSizeInHalfGpu(staged.targetSize).head
+    val halfBytes = newTargetSize.targetSize
+    val baseOff = staged.subDataStart
+    var splitIdx = staged.startIdx + 1
+    while (splitIdx < staged.endIdx - 1 && (staged.offsets(splitIdx) - baseOff) < halfBytes) {
+      splitIdx += 1
+    }
+    val firstSize = staged.offsets(splitIdx) - baseOff
+    val secondSize = staged.offsets(staged.endIdx) - staged.offsets(splitIdx)
+    val t1 = AutoCloseableTargetSize(halfBytes, minSplitSizeForRetry, firstSize)
+    val t2 = AutoCloseableTargetSize(halfBytes, minSplitSizeForRetry, secondSize)
+    staged.combinedHost.incRefCount()
+    val part1 = new KudoStagedHostBatch(
+      staged.combinedHost, staged.dataLen, staged.offsetsPos, staged.offsets,
+      staged.startIdx, splitIdx, t1)
+    staged.combinedHost.incRefCount()
+    val part2 = new KudoStagedHostBatch(
+      staged.combinedHost, staged.dataLen, staged.offsetsPos, staged.offsets,
+      splitIdx, staged.endIdx, t2)
+    Seq(part1, part2)
+  }
+
+  @volatile private[this] var stagedInputIter: Option[Iterator[KudoStagedHostBatch]] = None
+
+  override def close(): Unit = {
+    try {
+      stagedInputIter.foreach(_.foreach(_.safeClose()))
+      stagedInputIter = None
+    } finally {
+      super.close()
+    }
+  }
+
+  override def next(): ColumnarBatch = {
+    if (!hasNext) {
+      throw new NoSuchElementException("No more host batches to concatenate")
+    }
+    getNextResult() match {
+      case Some(result) => result
+      case None =>
+        withResource(new NvtxRange("BufferNextBatch", NvtxColor.ORANGE)) { _ =>
+          bufferNextBatch()
+        }
+        val input = extractAndUpdateBatch()
+        val rawCols = input.toArray
+        if (rawCols.isEmpty) {
+          throw new IllegalStateException("Expected non-empty serialized tables batch")
+        }
+        rawCols(0) match {
+          case _: GpuCompTableColumn =>
+            val gcols = rawCols.map(_.asInstanceOf[GpuCompTableColumn])
+            // Stage compressed GCP1 blocks OUTSIDE GpuSemaphore (3-5x smaller than Kudo!)
+            val staged = withResource(gcols) { arr =>
+              withResource(new MetricRange(concatTimeMetric)) { _ =>
+                GpuCompShuffleSupport.stageCompressedToHost(arr, dataTypes)
+              }
+            }
+            closeOnExcept(staged) { _ =>
+              GpuSemaphore.acquireIfNecessary(TaskContext.get())
+            }
+            withResource(new NvtxRange("concatTablesInGpu", NvtxColor.ORANGE)) { _ =>
+              withResource(new MetricRange(concatTimeMetric)) { _ =>
+                withResource(staged) { sb =>
+                  withRetryNoSplit[ColumnarBatch] {
+                    GpuCompShuffleSupport.decompressStagedOnGpu(sb, dataTypes)
+                  }
+                }
+              }
+            }
+          case _: KudoSerializedTableColumn =>
+            val cols = rawCols.map(_.asInstanceOf[KudoSerializedTableColumn])
+            val numCols = cols(0).spillableKudoTable.header.getNumColumns
+            if (numCols == 0) {
+              val totalRows = withResource(cols)(_.map(kudoGpuOp.getNumRows).sum)
+              new ColumnarBatch(Array.empty, totalRows)
+            } else {
+              val staged = withResource(cols) { arr =>
+                withResource(new MetricRange(concatTimeMetric)) { _ =>
+                  kudoGpuOp.stageToHost(arr, targetBatchSize, minSplitSizeForRetry)
+                }
+              }
+              closeOnExcept(staged) { _ =>
+                GpuSemaphore.acquireIfNecessary(TaskContext.get())
+              }
+              withResource(new NvtxRange("concatTablesInGpu", NvtxColor.ORANGE)) { _ =>
+                withResource(new MetricRange(concatTimeMetric)) { _ =>
+                  val wrapperIter = Iterator(staged)
+                  stagedInputIter = Some(wrapperIter)
+                  val resultIter = withRetry(wrapperIter, stagedSplitPolicy) { sb =>
+                    kudoGpuOp.assembleStagedOnGpu(sb)
+                  }
+                  if (resultIter.hasNext) {
+                    val firstResult = resultIter.next()
+                    closeOnExcept(firstResult) { _ =>
+                      if (resultIter.hasNext) {
+                        pendingResultIter = Some(resultIter)
+                      }
+                    }
+                    firstResult
+                  } else {
+                    throw new IllegalStateException("withRetry returned empty iterator")
+                  }
+                }
+              }
+            }
+          case other =>
+            rawCols.safeClose()
+            throw new IllegalStateException(s"Unexpected column type: ${other.getClass}")
+        }
+    }
   }
 }
 
@@ -899,7 +1162,7 @@ abstract class GpuMetricIteratorBase[T](
     val inputBatch = GpuMetric.ns(readTimeMetric, opTimeMetric) {
       iter.next()
     }
-    GpuMetric.ns(opTimeMetric) {
+    opTimeMetric.ns {
       NvtxRegistry.SHUFFLE_CONCAT_LOAD_BATCH {
         val batch = convertToOutputBatch(inputBatch)
         outputBatchesMetric += 1

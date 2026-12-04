@@ -24,7 +24,6 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rapids.LocationPreservingMapPartitionsRDD
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, ExprId}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
@@ -93,6 +92,20 @@ class GpuOpTimeTrackingRDD[T: scala.reflect.ClassTag](
 
   override def getPreferredLocations(split: Partition): Seq[String] =
     firstParent[T].preferredLocations(split)
+}
+
+private[rapids] class GpuTaskMetricsRegistrationRDD(
+    prev: RDD[ColumnarBatch],
+    gpuMetrics: GpuTaskMetrics) extends RDD[ColumnarBatch](prev) {
+  override def compute(split: Partition, context: TaskContext): Iterator[ColumnarBatch] = {
+    gpuMetrics.makeSureRegistered()
+    firstParent[ColumnarBatch].compute(split, context)
+  }
+
+  override def getPartitions: Array[Partition] = firstParent[ColumnarBatch].partitions
+
+  override def getPreferredLocations(split: Partition): Seq[String] =
+    firstParent[ColumnarBatch].preferredLocations(split)
 }
 
 object GpuExec {
@@ -259,68 +272,59 @@ trait GpuExec extends SparkPlan with Logging {
    * OP_TIME_NEW metrics and deduplicates them
    */
   def getDescendantOpTimeMetrics: Seq[GpuMetric] = {
+    val kids = children
+    if (kids.isEmpty) return Seq.empty
+    val visited = new java.util.IdentityHashMap[SparkPlan, java.lang.Boolean](16)
+    val seenMetrics = new java.util.IdentityHashMap[GpuMetric, java.lang.Boolean](16)
+    val out = new scala.collection.mutable.ArrayBuffer[GpuMetric](8)
 
-    def collectChildOpTimeMetricsRecursive(
-        plan: SparkPlan, visited: Set[SparkPlan]): Set[GpuMetric] = {
-      if (visited.contains(plan)) {
-        // Avoid infinite recursion and duplicate collection for shared operators
-        Set.empty
-      } else {
-        val newVisited = visited + plan
-        plan match {
-          case gpuExec: GpuExec =>
-            val currentMetric = gpuExec.getOpTimeNewMetric.toSet
-            // Log warning if the expected metric is not found
-            if (currentMetric.isEmpty) {
+    def collect(plan: SparkPlan): Unit = {
+      if (visited.put(plan, java.lang.Boolean.TRUE) != null) return
+      plan match {
+        case gpuExec: GpuExec =>
+          gpuExec.getOpTimeNewMetric match {
+            case Some(m) =>
+              if ((m ne NoopMetric) && seenMetrics.put(m, java.lang.Boolean.TRUE) == null) {
+                out += m
+              }
+            case None =>
               logWarning(s"${gpuExec.getClass.getSimpleName} " +
                 s"returned empty metrics in getOpTimeNewMetric")
+          }
+          if (!gpuExec.isInstanceOf[Exchange] &&
+              !gpuExec.isInstanceOf[GpuCustomShuffleReaderExec]) {
+            val cs = gpuExec.children
+            var i = 0
+            val n = cs.length
+            while (i < n) {
+              collect(cs(i))
+              i += 1
             }
-            // Recursively collect from children
-            val childMetrics = {
-              // Why use Exchange instead of GpuShuffleExchangeExecBase?
-              // Because classes like delta.GpuOptimizeWriteExchangeExec also extends Exchange
-              if (gpuExec.isInstanceOf[Exchange] ||
-                gpuExec.isInstanceOf[GpuCustomShuffleReaderExec]) {
-                Set.empty
-              } else {
-                gpuExec.children.flatMap { child =>
-                  collectChildOpTimeMetricsRecursive(child, newVisited)
-                }.toSet
-              }
+          }
+        case q: ShuffleQueryStageExec =>
+          collect(q.plan)
+        case r: ReusedExchangeExec =>
+          collect(r.child)
+        case other =>
+          if (!other.isInstanceOf[Exchange]) {
+            val cs = other.children
+            var i = 0
+            val n = cs.length
+            while (i < n) {
+              collect(cs(i))
+              i += 1
             }
-            currentMetric ++ childMetrics
-          case q: ShuffleQueryStageExec =>
-            // AQE wraps a reduce-side exchange in a ShuffleQueryStageExec, which is a
-            // LeafExecNode (its children are empty). Descend into the wrapped plan so the
-            // exchange's "op time (shuffle read)" metric is collected and excluded from
-            // the consumers in this stage. Without this, the shuffle read time is counted
-            // both in the exchange metric and again inside each consumer's op time,
-            // over-counting the stage's op time. Only shuffle stages carry shuffle-read
-            // op time, so BroadcastQueryStageExec is intentionally not matched.
-            collectChildOpTimeMetricsRecursive(q.plan, newVisited)
-          case r: ReusedExchangeExec =>
-            // A reused exchange similarly hides the real exchange behind a leaf node.
-            collectChildOpTimeMetricsRecursive(r.child, newVisited)
-          case other =>
-            if (other.isInstanceOf[Exchange]) {
-              // Do not recurse into Exchange children
-              Set.empty
-            } else {
-              // For non-GPU operators, still recurse into their children
-              plan.children.flatMap { child =>
-                collectChildOpTimeMetricsRecursive(child, newVisited)
-              }.toSet
-            }
-        }
+          }
       }
     }
 
-    // Start recursive collection from direct children
-    val allChildMetrics = children.flatMap { child =>
-      collectChildOpTimeMetricsRecursive(child, Set.empty)
-    }.toSet
-
-    allChildMetrics.toSeq
+    var i = 0
+    val n = kids.length
+    while (i < n) {
+      collect(kids(i))
+      i += 1
+    }
+    out.toSeq
   }
 
   // For GpuShuffleExchangeExecBase and GpuCustomShuffleReaderExec,
@@ -333,7 +337,8 @@ trait GpuExec extends SparkPlan with Logging {
   protected def wrapWithTimeTrackingRDD[T: scala.reflect.ClassTag](rdd: RDD[T]): RDD[T] = {
     // Wrap with GpuOpTimeTrackingRDD using OP_TIME_NEW metric
     getOpTimeNewMetric match {
-      case Some(opTimeNewMetric) if enableOpTimeTrackingRdd =>
+      case Some(opTimeNewMetric)
+          if enableOpTimeTrackingRdd && (opTimeNewMetric ne NoopMetric) =>
         val descendantOpTimeMetrics =
           if (this.isInstanceOf[Exchange]
             || this.isInstanceOf[GpuCustomShuffleReaderExec]) {
@@ -348,20 +353,24 @@ trait GpuExec extends SparkPlan with Logging {
     }
   }
 
-  final override def doExecuteColumnar(): RDD[ColumnarBatch] = {
-    this.dumpLoreMetaInfo()
-    // this is the core of op time new
-    val origin = wrapWithTimeTrackingRDD(internalDoExecuteColumnar())
-    val wrappedForLORE = this.dumpLoreRDD(origin)
+  final override def doExecuteColumnar(): RDD[ColumnarBatch] =
+    executeColumnarRDD(internalDoExecuteColumnar())
 
-    val metrics = getTaskMetrics
-    metrics.map { gpuMetrics =>
-      // This is ugly, but it reduces the need to change all exec nodes, so we are doing it here
-      LocationPreservingMapPartitionsRDD(wrappedForLORE) { iter =>
-        gpuMetrics.makeSureRegistered()
-        iter
+  /** Applies operator timing, LORE, and task-metric registration to a columnar RDD. */
+  protected final def executeColumnarRDD(rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(sparkContext) {
+      this.dumpLoreMetaInfo()
+      // this is the core of op time new
+      val origin = wrapWithTimeTrackingRDD(rdd)
+      val wrappedForLORE = this.dumpLoreRDD(origin)
+
+      val metrics = getTaskMetrics
+      if (metrics.isDefined) {
+        new GpuTaskMetricsRegistrationRDD(wrappedForLORE, metrics.get)
+      } else {
+        wrappedForLORE
       }
-    }.getOrElse(wrappedForLORE)
+    }
   }
 
   override def stringArgs: Iterator[Any] = super.stringArgs ++ loreArgs

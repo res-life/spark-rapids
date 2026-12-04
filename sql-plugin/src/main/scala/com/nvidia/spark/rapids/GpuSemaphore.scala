@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -340,6 +340,7 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
    * If this task holds the GPU semaphore or not.
    */
   private var hasSemaphore = false
+  @volatile private[rapids] var fastOwnerThread: Thread = null
   @volatile private var lastAcquired: Long = 0L
   @volatile private var lastReleased: Long = 0L
 
@@ -378,9 +379,13 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
       throw new IllegalStateException("Should not move to active without holding the semaphore")
     }
     blockedThreads.remove(t)
-    // signal the GpuBubbleTimerManager about the decrease of blockedThreads
     bubbleTimerMgr.removeWaiter()
     activeThreads.add(t)
+    if (activeThreads.size() == 1) {
+      fastOwnerThread = t
+    } else {
+      fastOwnerThread = null
+    }
   }
 
   /**
@@ -490,6 +495,7 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
   }
 
   def releaseSemaphore(semaphore: GpuBackingSemaphore): Unit = synchronized {
+    fastOwnerThread = null
     val t = Thread.currentThread()
     activeThreads.remove(t)
     if (hasSemaphore) {
@@ -577,6 +583,11 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
   }
 
   def acquireIfNecessary(context: TaskContext): Unit = {
+    val taskAttemptIdFast = context.taskAttemptId()
+    val existingInfo = tasks.get(taskAttemptIdFast)
+    if (existingInfo != null && existingInfo.fastOwnerThread.eq(Thread.currentThread())) {
+      return
+    }
     // Make sure that the thread/task is registered before we try and block
     TaskRegistryTracker.registerThreadForRetry()
     GpuTaskMetrics.get.semWaitTime {

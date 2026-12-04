@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, Table}
+import ai.rapids.cudf.{ContiguousTable, DeviceMemoryBuffer, HostMemoryBuffer, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRetryNoSplit, SizeProvider}
 import com.nvidia.spark.rapids.spill.{SpillableColumnarBatchFromBufferHandle, SpillableColumnarBatchHandle, SpillableCompressedColumnarBatchHandle, SpillableDeviceBufferHandle, SpillableHostBufferHandle, SpillableHostColumnarBatchHandle, SpillableTableHandle}
@@ -350,7 +350,6 @@ object SpillableColumnarBatch {
    */
   def apply(batch: ColumnarBatch,
       priority: Long): SpillableColumnarBatch = {
-    Cuda.DEFAULT_STREAM.sync()
     val numRows = batch.numRows()
     if (batch.numCols() <= 0) {
       // We consumed it
@@ -387,7 +386,6 @@ object SpillableColumnarBatch {
       ct: ContiguousTable,
       sparkTypes: Array[DataType],
       priority: Long): SpillableColumnarBatch = {
-    Cuda.DEFAULT_STREAM.sync()
     new SpillableColumnarBatchFromBufferImpl(
       SpillableColumnarBatchFromBufferHandle(ct, sparkTypes),
       ct.getRowCount.toInt,
@@ -518,7 +516,6 @@ object SpillableBuffer {
   def apply(
       buffer: DeviceMemoryBuffer,
       priority: Long): SpillableBuffer = {
-    Cuda.DEFAULT_STREAM.sync()
     val handle = SpillableDeviceBufferHandle(buffer) // TODO: AB: priority
     new SpillableBuffer(handle)
   }
@@ -596,7 +593,6 @@ object SpillableTable {
    * @param priority      the initial spill priority of this table
    */
   def apply(table: Table, priority: Long): SpillableTable = {
-    Cuda.DEFAULT_STREAM.sync()
     val handle = SpillableTableHandle(table)
     // TODO: handle.setSpillPriority(priority) when priority support is implemented
     new SpillableTable(handle, table.getRowCount, table.getNumberOfColumns)

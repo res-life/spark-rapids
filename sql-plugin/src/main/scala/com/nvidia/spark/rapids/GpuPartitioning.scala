@@ -34,7 +34,7 @@ trait GpuPartitioning extends Partitioning {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
         _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
-    val rapidsConf = new RapidsConf(SQLConf.get)
+    val rapidsConf = GpuRapidsConfCache.get(SQLConf.get)
     (rapidsConf.shuffleParitioningMaxCpuBatchSize,
       rapidsConf.shuffleCompressionMaxBatchMemory,
       GpuShuffleEnv.useGPUShuffle(rapidsConf),
@@ -126,9 +126,6 @@ trait GpuPartitioning extends Partitioning {
 
   def sliceInternalOnCpuAndClose(numRows: Int, partitionIndexes: Array[Int],
       partitionColumns: Array[GpuColumnVector]): Array[(ColumnarBatch, Int)] = {
-    // We need to make sure that we have a null count calculated ahead of time.
-    // This should be a temp work around.
-    partitionColumns.foreach(_.getBase.getNullCount)
     val totalInputSize = GpuColumnVector.getTotalDeviceMemoryUsed(partitionColumns)
     val mightNeedToSplit = totalInputSize > maxCpuBatchSize
 
@@ -138,7 +135,7 @@ trait GpuPartitioning extends Partitioning {
     val hostPartColumns = NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, memCopyTime) {
       val hostColumns = withResource(partitionColumns) { _ =>
         withRetryNoSplit {
-          partitionColumns.safeMap(_.copyToHostAsync(Cuda.DEFAULT_STREAM))
+          partitionColumns.safeMap(_.copyToHostAsyncWithoutNullCount(Cuda.DEFAULT_STREAM))
         }
       }
       closeOnExcept(hostColumns) { _ =>
@@ -222,16 +219,17 @@ trait GpuPartitioning extends Partitioning {
             s"GPU-serialized shuffle batch is ${data.getLength} bytes, exceeding the " +
             s"$maxGpuSerializedSliceBytes-byte (2GB) limit addressable by the Int " +
             s"serialized-slice offsets; reduce spark.rapids.sql.batchSizeBytes")
-          closeOnExcept(Seq(HostMemoryBuffer.allocate(data.getLength),
-            HostMemoryBuffer.allocate(offsets.getLength))) { seq =>
-            val dataHost = seq(0)
-            val offsetsHost = seq(1)
-            NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
-              dataHost.copyFromDeviceBufferAsync(data, Cuda.DEFAULT_STREAM)
-              offsetsHost.copyFromDeviceBufferAsync(offsets, Cuda.DEFAULT_STREAM)
-              Cuda.DEFAULT_STREAM.sync()
+          NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, memCopyTime) {
+            closeOnExcept(HostMemoryBuffer.allocate(data.getLength)) { dataHost =>
+              closeOnExcept(HostMemoryBuffer.allocate(offsets.getLength)) { offsetsHost =>
+                NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
+                  dataHost.copyFromDeviceBufferAsync(data, Cuda.DEFAULT_STREAM)
+                  offsetsHost.copyFromDeviceBufferAsync(offsets, Cuda.DEFAULT_STREAM)
+                  Cuda.DEFAULT_STREAM.sync()
+                }
+                (dataHost, offsetsHost)
+              }
             }
-            (dataHost, offsetsHost)
           }
         }
       }
@@ -274,7 +272,22 @@ trait GpuPartitioning extends Partitioning {
     // Both GPU slicers build a cuDF Table, which cannot hold a rows-only batch. The CPU
     // slicer cuts one by row count, and every shuffle writer accepts its zero-column slices.
     val rowsOnly = partitionColumns.isEmpty
-    if (usesKudoGPUSlicing && !rowsOnly) {
+    if (GpuCompShuffleSupport.isEnabled && !rowsOnly && !usesGPUShuffle &&
+        GpuCompShuffleSupport.canCompress(partitionColumns)) {
+      val fallbackCopy = partitionColumns.map(_.incRefCount())
+      try {
+        val out = GpuCompShuffleSupport.sliceAndCompressOnGpu(
+          numRows, numPartitions, partitionIndexes, partitionColumns, memCopyTime)
+        fallbackCopy.safeClose()
+        out
+      } catch {
+        case _: GpuCompOomFallbackException =>
+          sliceInternalOnCpuAndClose(numRows, partitionIndexes, fallbackCopy)
+        case t: Throwable =>
+          fallbackCopy.safeClose()
+          throw t
+      }
+    } else if (usesKudoGPUSlicing && !rowsOnly) {
       sliceAndSerializeOnGpu(numRows, partitionIndexes, partitionColumns)
     } else {
       val sliceOnGpu = usesGPUShuffle && !rowsOnly
@@ -347,6 +360,7 @@ trait GpuPartitioning extends Partitioning {
   }
 
   private var memCopyTime: GpuMetric = NoopMetric
+  protected def getD2hCopyTime: GpuMetric = memCopyTime
 
   /**
    * Setup sub-metrics for the performance debugging of GpuPartition. This method is expected to

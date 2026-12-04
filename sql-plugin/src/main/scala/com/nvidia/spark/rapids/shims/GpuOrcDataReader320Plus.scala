@@ -19,13 +19,14 @@ import java.io.EOFException
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 
-import ai.rapids.cudf.HostMemoryBuffer
+import com.nvidia.spark.rapids.{GpuMetric, HostAlloc}
 import com.nvidia.spark.rapids.Arm.closeOnExcept
-import com.nvidia.spark.rapids.GpuMetric
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.hive.common.io.DiskRangeList
 import org.apache.orc.OrcProto
 import org.apache.orc.impl.{BufferChunk, BufferChunkList, DataReaderProperties, InStream, OrcCodecPool}
+
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 
 abstract class GpuOrcDataReader320Plus(
     props: DataReaderProperties,
@@ -39,6 +40,7 @@ abstract class GpuOrcDataReader320Plus(
         data: ByteBuffer): DiskRangeList = {
       var current = first
       val offset = current.getOffset
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
       while (current ne last.next) {
         val buffer = if (current eq last) data else data.duplicate()
         buffer.position((current.getOffset - offset).toInt)
@@ -48,7 +50,8 @@ abstract class GpuOrcDataReader320Plus(
         val cacheToken = fileCache.startDataRangeCache(inputFile,
           current.getOffset, current.getLength)
         cacheToken.foreach { token =>
-          val hmb = closeOnExcept(HostMemoryBuffer.allocate(current.getLength, false)) { hmb =>
+          val hmb = closeOnExcept(
+              HostAlloc.alloc(current.getLength, preferPinned = false, taskMetrics)) { hmb =>
             hmb.setBytes(0, buffer.array(),
               buffer.arrayOffset() + buffer.position(), current.getLength)
             hmb
