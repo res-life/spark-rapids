@@ -15,8 +15,9 @@
  */
 package org.apache.spark.sql.rapids
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, EOFException, IOException}
-import java.nio.ByteBuffer
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream,
+  EOFException, IOException}
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -24,8 +25,11 @@ import scala.collection.mutable.ArrayBuffer
 import scala.util.Random
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{DirectKudoInputStreams, ZeroCopyLz4InputStream}
+import com.nvidia.spark.rapids.{DirectKudoInputStreams, GpuCompSerializedBatchIterator,
+  GpuCompShuffleJni, GpuCompTableColumn, KudoSerializedTableColumn,
+  MixedGpuCompOrKudoBatchIterator, NoopMetric, RapidsConf, ZeroCopyLz4InputStream}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.spill.SpillFramework
 import io.netty.buffer.Unpooled
 import net.jpountz.lz4.LZ4BlockOutputStream
 import org.scalatest.funsuite.AnyFunSuite
@@ -456,5 +460,178 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
       m2.release()
     }
     assert(bb2.refCnt() == 0)
+  }
+
+  private def makeGcp1Record(
+      numRows: Int,
+      numCols: Int,
+      decodedBytes: Int,
+      body: Array[Byte]): Array[Byte] = {
+    val total = GpuCompShuffleJni.PART_HEADER_BYTES + body.length
+    val out = new Array[Byte](total)
+    val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+    bb.putInt(0, GpuCompShuffleJni.MAGIC)
+    bb.putInt(4, numRows)
+    bb.putInt(8, numCols)
+    bb.putInt(12, total)
+    bb.putInt(16, decodedBytes)
+    bb.putInt(20, 0)
+    System.arraycopy(body, 0, out, GpuCompShuffleJni.PART_HEADER_BYTES, body.length)
+    out
+  }
+
+  private def makeLz4KudoRecord(numRows: Int, payload: Array[Byte]): Array[Byte] = {
+    val raw = new ByteArrayOutputStream()
+    val dos = new DataOutputStream(raw)
+    dos.writeInt(0x4B554430) // "KUD0"
+    dos.writeInt(0) // offset
+    dos.writeInt(numRows)
+    dos.writeInt(0) // validityBufferLen
+    dos.writeInt(0) // offsetBufferLen
+    dos.writeInt(payload.length) // totalDataLen
+    dos.writeInt(1) // numColumns
+    dos.writeByte(0) // hasValidityBuffer
+    dos.write(payload)
+    dos.flush()
+    compressConcatenatedLz4(Seq(raw.toByteArray), blockSize = 4096)
+  }
+
+  test("GpuCompSerializedBatchIterator uses exact decoded_bytes header field when present") {
+    val body = Array.tabulate[Byte](64)(i => (i * 3).toByte)
+    val recExact = makeGcp1Record(256, 1, 17412, body)
+    val recLegacy = makeGcp1Record(256, 1, 0, body)
+    val combined = recExact ++ recLegacy
+
+    val managed = new NioManagedBuffer(ByteBuffer.wrap(combined))
+    withResource(new ZeroCopyLz4InputStream(managed)) { in =>
+      assert(in.isGpuCompBlock())
+      val iter = new GpuCompSerializedBatchIterator(in, in, null, NoopMetric)
+      assert(iter.hasNext)
+      val (_, b1) = iter.next()
+      withResource(b1) { _ =>
+        val col = b1.column(0).asInstanceOf[GpuCompTableColumn]
+        assert(col.numRows == 256)
+        assert(col.estUncompressedBytes == 17412L)
+      }
+      assert(iter.hasNext)
+      val (_, b2) = iter.next()
+      withResource(b2) { _ =>
+        val col = b2.column(0).asInstanceOf[GpuCompTableColumn]
+        assert(col.numRows == 256)
+        assert(col.estUncompressedBytes == 256L * 8L)
+      }
+      assert(!iter.hasNext)
+    }
+  }
+
+  test("MixedGpuCompOrKudoBatchIterator reads mixed GCP1 and LZ4B/Kudo streams on all backends") {
+    SpillFramework.initialize(new RapidsConf(Map.empty[String, String]))
+    try {
+      val gcpBody1 = Array.tabulate[Byte](120)(i => (i ^ 0x5A).toByte)
+      val gcpBody2 = Array.tabulate[Byte](200)(i => (i * 7 + 1).toByte)
+      val kudoData1 = Array.tabulate[Byte](5000)(i => (i % 31).toByte)
+      val kudoData2 = Array.tabulate[Byte](333)(i => ((i * 13) & 0xFF).toByte)
+
+      val gcp1 = makeGcp1Record(10, 2, 12345, gcpBody1)
+      val gcp2 = makeGcp1Record(20, 2, 67890, gcpBody2)
+      val lz4Kudo1 = makeLz4KudoRecord(15, kudoData1)
+      val lz4Kudo2 = makeLz4KudoRecord(25, kudoData2)
+
+      val patterns: Seq[(String, Seq[(String, Array[Byte], Int, Int, Array[Byte])])] = Seq(
+        ("GCP1 -> LZ4B", Seq(
+          ("gcp", gcp1, 10, 12345, gcp1),
+          ("kudo", lz4Kudo1, 15, kudoData1.length, kudoData1))),
+        ("LZ4B -> GCP1", Seq(
+          ("kudo", lz4Kudo1, 15, kudoData1.length, kudoData1),
+          ("gcp", gcp1, 10, 12345, gcp1))),
+        ("GCP1 -> LZ4B -> GCP1 -> LZ4B", Seq(
+          ("gcp", gcp1, 10, 12345, gcp1),
+          ("kudo", lz4Kudo1, 15, kudoData1.length, kudoData1),
+          ("gcp", gcp2, 20, 67890, gcp2),
+          ("kudo", lz4Kudo2, 25, kudoData2.length, kudoData2))),
+        ("pure GCP1", Seq(
+          ("gcp", gcp1, 10, 12345, gcp1),
+          ("gcp", gcp2, 20, 67890, gcp2))),
+        ("pure LZ4B", Seq(
+          ("kudo", lz4Kudo1, 15, kudoData1.length, kudoData1),
+          ("kudo", lz4Kudo2, 25, kudoData2.length, kudoData2)))
+      )
+
+      def verifyStream(
+          in: ZeroCopyLz4InputStream,
+          expected: Seq[(String, Array[Byte], Int, Int, Array[Byte])]): Unit = {
+        val dIn = new DataInputStream(in)
+        val iter = new MixedGpuCompOrKudoBatchIterator(
+          in, dIn, in, Some(in), null, NoopMetric)
+        expected.foreach { case (kind, _, rows, sizeOrDecoded, expectedBytes) =>
+          assert(iter.hasNext)
+          val (_, batch) = iter.next()
+          withResource(batch) { _ =>
+            assert(batch.numRows() == rows)
+            kind match {
+              case "gcp" =>
+                val col = batch.column(0).asInstanceOf[GpuCompTableColumn]
+                assert(col.estUncompressedBytes == sizeOrDecoded.toLong)
+                val actual = new Array[Byte](col.compBytes)
+                col.buffer.getBytes(actual, 0, 0L, col.compBytes)
+                assert(actual.sameElements(expectedBytes))
+              case "kudo" =>
+                val col = batch.column(0).asInstanceOf[KudoSerializedTableColumn]
+                assert(col.spillableKudoTable.header.getTotalDataLen == sizeOrDecoded)
+                val actual = new Array[Byte](sizeOrDecoded)
+                withResource(col.spillableKudoTable.makeKudoTable) { kt =>
+                  kt.getBuffer.getBytes(actual, 0, 0L, sizeOrDecoded)
+                }
+                assert(actual.sameElements(expectedBytes))
+            }
+          }
+        }
+        assert(!iter.hasNext)
+      }
+
+      patterns.foreach { case (label, recs) =>
+        val bytes = recs.flatMap(_._2).toArray
+
+        // 1. Multi-slice composite direct NettyManagedBuffer (17-byte slices split 21B LZ4 EOF)
+        val comp = Unpooled.compositeBuffer()
+        var off = 0
+        while (off < bytes.length) {
+          val len = math.min(17, bytes.length - off)
+          val part = Unpooled.directBuffer(len)
+          part.writeBytes(bytes, off, len)
+          comp.addComponent(true, part)
+          off += len
+        }
+        val nettyManaged = new NettyManagedBuffer(comp)
+        try {
+          withResource(new ZeroCopyLz4InputStream(nettyManaged)) { in =>
+            verifyStream(in, recs)
+          }
+        } finally {
+          nettyManaged.release()
+        }
+        assert(comp.refCnt() == 0, s"$label leaked composite ByteBuf")
+
+        // 2. FileSegmentManagedBuffer
+        val tmp = Files.createTempFile("zc-mixed", ".bin").toFile
+        try {
+          Files.write(tmp.toPath, bytes)
+          val seg = new FileSegmentManagedBuffer(null, tmp, 0L, bytes.length)
+          withResource(new ZeroCopyLz4InputStream(seg)) { in =>
+            verifyStream(in, recs)
+          }
+        } finally {
+          tmp.delete()
+        }
+
+        // 3. Heap fallback InputStream
+        val heapManaged = new NioManagedBuffer(ByteBuffer.wrap(bytes))
+        withResource(new ZeroCopyLz4InputStream(heapManaged)) { in =>
+          verifyStream(in, recs)
+        }
+      }
+    } finally {
+      SpillFramework.shutdown()
+    }
   }
 }

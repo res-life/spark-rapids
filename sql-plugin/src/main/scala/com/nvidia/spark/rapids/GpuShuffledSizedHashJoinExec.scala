@@ -1212,6 +1212,26 @@ class KudoSpillableHostConcatResult(kudoTableHeader: KudoTableHeader,
   override def getDataLen: Long = bufferLength
 }
 
+class GpuCompSpillableHostConcatResult(
+    numRows: Int,
+    numCols: Int,
+    compBytes: Int,
+    estUncompressedBytes: Long,
+    val hmb: HostMemoryBuffer
+) extends SpillableHostConcatResult {
+  require(hmb != null, "HostMemoryBuffer cannot be null")
+
+  override def toBatch: ColumnarBatch = closeOnExcept(spillableBuffer.getHostBuffer()) { hostBuf =>
+    new ColumnarBatch(
+      Array(new GpuCompTableColumn(hostBuf, numRows, numCols, compBytes, estUncompressedBytes)),
+      numRows)
+  }
+
+  override def getNumRows: Long = numRows.toLong
+
+  override def getDataLen: Long = estUncompressedBytes
+}
+
 object SpillableHostConcatResult {
   def from(batch: ColumnarBatch): SpillableHostConcatResult = {
     require(batch.numCols() == 1, "Batch must have exactly 1 column")
@@ -1222,6 +1242,11 @@ object SpillableHostConcatResult {
         val buffer = col.spillableKudoTable.makeKudoTable.getBuffer
         new KudoSpillableHostConcatResult(oldKudoTable.header, buffer)
       }
+      case col: GpuCompTableColumn =>
+        val buffer = col.buffer
+        buffer.incRefCount()
+        new GpuCompSpillableHostConcatResult(
+          col.numRows, col.numCols, col.compBytes, col.estUncompressedBytes, buffer)
       case col: SerializedTableColumn =>
         val buffer = col.hostBuffer
         buffer.incRefCount()

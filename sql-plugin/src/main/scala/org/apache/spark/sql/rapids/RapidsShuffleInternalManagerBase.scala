@@ -694,6 +694,10 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
               (SlicedSerializedColumnVector.incRefCount(columnarBatch),
                 SlicedSerializedColumnVector.getTotalHostMemoryUsed(
                   columnarBatch))
+            case _: GpuCompSerializedColumnVector =>
+              (GpuCompSerializedColumnVector.incRefCount(columnarBatch),
+                GpuCompSerializedColumnVector.getTotalHostMemoryUsed(
+                  columnarBatch))
             case other =>
               throw new IllegalStateException(
                 s"Unexpected column type in ColumnarBatch: ${other.getClass.getName}. " +
@@ -909,6 +913,23 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                   s"partition $reducePartitionId: cancelled before starting")
             }
             try {
+              if (cb.numCols() > 0 && cb.column(0).isInstanceOf[GpuCompSerializedColumnVector]) {
+                val (owned, uncompBytes) = withResource(cb) { batch =>
+                  val v = batch.column(0).asInstanceOf[GpuCompSerializedColumnVector]
+                  val buf = OwnedBuffer.fromNativeSlice(v.hostBuf, v.startOffset, v.length)
+                  (buf, v.uncompressedBytes)
+                }
+                serializerInstance match {
+                  case r: DataSizeRecorder => r.recordDataSize(uncompBytes)
+                  case _ =>
+                }
+                closeOnExcept(owned) { buf =>
+                  val compressedSize = buf.getCount
+                  totalCompressedSize.addAndGet(compressedSize)
+                  quotaToRelease.resize(buf.getCapacity)
+                  CompressedRecord(buf, compressedSize, quotaToRelease)
+                }
+              } else {
               val stream = closeOnExcept(cb)(
                 _ => new SegmentedHostOutputStream(batchForRecord.slabPool))
               withResource(stream) { buffer =>
@@ -938,6 +959,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                   quotaToRelease.resize(owned.getCapacity)
                   CompressedRecord(owned, compressedSize, quotaToRelease)
                 }
+              }
               }
             } catch {
               case e: InterruptedException =>

@@ -1363,8 +1363,44 @@ private class RapidsBufferReleasingInputStream(
     private val detectCorruption: Boolean,
     private val isNetworkReqDone: Boolean,
     private val checkedInOpt: Option[CheckedInputStream])
-  extends InputStream {
+  extends InputStream with DirectKudoInputStreams.HostBufferReadable
+    with com.nvidia.spark.rapids.GpuCompBlockDetectable {
   private[this] var closed = false
+
+  override def supportsMixedGpuCompRecords(): Boolean = {
+    delegate match {
+      case g: com.nvidia.spark.rapids.GpuCompBlockDetectable => g.supportsMixedGpuCompRecords()
+      case _ => false
+    }
+  }
+
+  override def probeNextRecord(): Int = {
+    tryOrFetchFailedException {
+      delegate match {
+        case g: com.nvidia.spark.rapids.GpuCompBlockDetectable => g.probeNextRecord()
+        case _ => -1
+      }
+    }
+  }
+
+  override def isGpuCompBlock(): Boolean = {
+    tryOrFetchFailedException {
+      delegate match {
+        case g: com.nvidia.spark.rapids.GpuCompBlockDetectable => g.isGpuCompBlock()
+        case _ => false
+      }
+    }
+  }
+
+  override def readFullyIntoHostBuffer(dst: HostMemoryBuffer, dstOffset: Long, len: Int): Unit =
+    tryOrFetchFailedException {
+      delegate match {
+        case hbr: DirectKudoInputStreams.HostBufferReadable =>
+          hbr.readFullyIntoHostBuffer(dst, dstOffset, len)
+        case _ =>
+          DirectKudoInputStreams.copyFromStreamPooled(dst, dstOffset, delegate, len)
+      }
+    }
 
   override def read(): Int =
     tryOrFetchFailedException(delegate.read())

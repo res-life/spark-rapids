@@ -680,6 +680,13 @@ public final class SegmentedHostOutputStream extends OutputStream {
       this.hasHeapSegments = hasHeapSegments;
     }
 
+    public static OwnedBuffer fromNativeSlice(HostMemoryBuffer buf, int offset, int length) {
+      buf.incRefCount();
+      List<Slice> list = new ArrayList<>(1);
+      list.add(new Slice(buf, offset, length));
+      return new OwnedBuffer(list, length, length, false);
+    }
+
     private void requireOpen() {
       if (slices == null) {
         throw new IllegalStateException("Record buffer is closed or ownership was transferred");
