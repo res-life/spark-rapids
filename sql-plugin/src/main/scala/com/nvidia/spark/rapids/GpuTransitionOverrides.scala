@@ -53,6 +53,35 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
   // previous name of the field `conf` collides with Rule#conf as of Spark 3.1.1
   var rapidsConf: RapidsConf = null
 
+  private def mapChildrenIfChanged(p: SparkPlan, f: SparkPlan => SparkPlan): SparkPlan = {
+    val children = p.children
+    if (children.isEmpty) return p
+    val len = children.length
+    var changed = false
+    var newArr: Array[SparkPlan] = null
+    var i = 0
+    val it = children.iterator
+    while (it.hasNext) {
+      val c = it.next()
+      val nc = f(c)
+      if (nc ne c) {
+        if (!changed) {
+          changed = true
+          newArr = new Array[SparkPlan](len)
+          var j = 0
+          val it2 = children.iterator
+          while (j < i) {
+            newArr(j) = it2.next()
+            j += 1
+          }
+        }
+      }
+      if (changed) newArr(i) = nc
+      i += 1
+    }
+    if (changed) p.withNewChildren(newArr.toSeq) else p
+  }
+
   def optimizeGpuPlanTransitions(plan: SparkPlan): SparkPlan = plan match {
     case HostColumnarToGpu(r2c: RowToColumnarExec, goal, _) =>
       val optimizedChild = optimizeGpuPlanTransitions(r2c.child)
@@ -62,15 +91,17 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       GpuColumnarToRowExec(optimizeGpuPlanTransitions(bb.child))
     case p if p.children.size == 1 =>
       // single child case, need to check over GpuColumnarToRowExec for injected projects
-      val optChild = optimizeGpuPlanTransitions(p.children.head)
+      val origChild = p.children.head
+      val optChild = optimizeGpuPlanTransitions(origChild)
       if (optChild.isInstanceOf[GpuColumnarToRowExec]) {
         // inserts postColumnarToRowTransition into newly-created GpuColumnarToRowExec
-        p.withNewChildren(Array(checkInjectedProject(p, optChild, isRowToCol = false)))
+        val projected = checkInjectedProject(p, optChild, isRowToCol = false)
+        if (projected eq origChild) p else p.withNewChildren(Array(projected))
       } else {
-        p.withNewChildren(Array(optChild))
+        if (optChild eq origChild) p else p.withNewChildren(Array(optChild))
       }
     case p => // default case
-      p.withNewChildren(p.children.map(optimizeGpuPlanTransitions))
+      mapChildrenIfChanged(p, optimizeGpuPlanTransitions)
   }
 
   /** Adds the appropriate coalesce after a shuffle depending on the type of shuffle configured */
@@ -535,7 +566,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
             cr.withNewChildren(Seq(withPrunedPartSchema(fss, projectList :+ condition)))))))))
 
     case _ =>
-      plan.withNewChildren(plan.children.map(prunePartitionForFileSourceScan))
+      mapChildrenIfChanged(plan, prunePartitionForFileSourceScan)
   }
 
   // This walks from the output to the input so disableUntilInput can walk its way from when
@@ -559,7 +590,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       val shouldDisable = disableUntilInput && !shouldEnableCoalesce(p)  ||
         //or if we should disable it and it is in a stage with a file input that would matter
         (disableCoalesceUntilInput(p) && hasDirectLineToInput(p))
-      p.withNewChildren(p.children.map(c => insertCoalesce(c, shouldDisable)))
+      mapChildrenIfChanged(p, c => insertCoalesce(c, shouldDisable))
   }
 
   /**
@@ -570,9 +601,9 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
   private def insertShuffleCoalesce(plan: SparkPlan): SparkPlan = plan match {
     case exec: GpuShuffleExchangeExecBase =>
       // always follow a GPU shuffle with a shuffle coalesce
-      GpuShuffleCoalesceExec(exec.withNewChildren(exec.children.map(insertShuffleCoalesce)),
+      GpuShuffleCoalesceExec(mapChildrenIfChanged(exec, insertShuffleCoalesce),
         rapidsConf.gpuTargetBatchSizeBytes)
-    case exec => exec.withNewChildren(plan.children.map(insertShuffleCoalesce))
+    case exec => mapChildrenIfChanged(exec, insertShuffleCoalesce)
   }
 
   /**
@@ -582,9 +613,9 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
     if (plan.supportsColumnar && plan.isInstanceOf[GpuExec]) {
       GpuBringBackToHost(insertColumnarToGpu(plan))
     } else if (plan.isInstanceOf[ColumnarToRowTransition] && plan.isInstanceOf[GpuExec]) {
-      plan.withNewChildren(plan.children.map(insertColumnarToGpu))
+      mapChildrenIfChanged(plan, insertColumnarToGpu)
     } else {
-      plan.withNewChildren(plan.children.map(insertColumnarFromGpu))
+      mapChildrenIfChanged(plan, insertColumnarFromGpu)
     }
   }
 
@@ -608,7 +639,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         TargetSize(rapidsConf.gpuTargetBatchSizeBytes),
         GpuTransitionOverrides.hostBatchCleanupFor(nonQueryStagePlan))
     } else {
-      plan.withNewChildren(plan.children.map(insertColumnarToGpu))
+      mapChildrenIfChanged(plan, insertColumnarToGpu)
     }
   }
 
@@ -628,14 +659,14 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       plan match {
         // look for any writing command, not just a GPU writing command
         case _: GpuDataWritingCommandExec | _: DataWritingCommandExec =>
-          plan.withNewChildren(plan.children.map(c => insertHashOptimizeSorts(c, true)))
+          mapChildrenIfChanged(plan, c => insertHashOptimizeSorts(c, true))
         case _: GpuHashJoin | _: GpuHashAggregateExec if hasWriteParent =>
           val gpuSortOrder = getOptimizedSortOrder(plan)
           GpuSortExec(gpuSortOrder, false, plan, SortEachBatch)(gpuSortOrder)
         case _: GpuHashJoin | _: GpuHashAggregateExec => plan
         case p =>
           if (p.outputOrdering.isEmpty) {
-            plan.withNewChildren(plan.children.map(c => insertHashOptimizeSorts(c, hasWriteParent)))
+            mapChildrenIfChanged(plan, c => insertHashOptimizeSorts(c, hasWriteParent))
           } else {
             plan
           }
@@ -1065,20 +1096,27 @@ object GpuTransitionOverrides {
   }
 
   def tagAqeQueryStageExchanges(plan: SparkPlan): Unit = {
-    def tagPlanAndSubqueries(plan: SparkPlan): Unit = {
-      plan.foreach { node =>
-        node match {
-          case exchange: Exchange =>
-            exchange.setTagValue(aqeQueryStageExchange, true)
-          case reused: ReusedSubqueryExec =>
-            tagPlanAndSubqueries(reused.child)
-          case _ =>
+    def tagPlanAndSubqueries(node: SparkPlan): Unit = {
+      node match {
+        case exchange: Exchange =>
+          exchange.setTagValue(aqeQueryStageExchange, true)
+        case reused: ReusedSubqueryExec =>
+          tagPlanAndSubqueries(reused.child)
+        case _ =>
+      }
+      val subs = node.subqueries
+      if (subs.nonEmpty) {
+        val sIt = subs.iterator
+        while (sIt.hasNext) {
+          tagPlanAndSubqueries(sIt.next())
         }
-        node.expressions.foreach(_.foreach {
-          case subquery: ExecSubqueryExpression =>
-            tagPlanAndSubqueries(subquery.plan)
-          case _ =>
-        })
+      }
+      val children = node.children
+      var i = 0
+      val n = children.length
+      while (i < n) {
+        tagPlanAndSubqueries(children(i))
+        i += 1
       }
     }
     tagPlanAndSubqueries(plan)
