@@ -1819,12 +1819,14 @@ trait SpillableStore[T <: SpillableHandle]
     }
   }
 
+  protected def prioritySnapshotIterator(): util.Iterator[T] = synchronized {
+    handles.priorityIterator()
+  }
+
   private def makeSpillPlan(spillNeeded: Long): SpillPlan = {
     val plan = new SpillPlan()
     var amountToSpill = 0L
-    val allHandles = synchronized {
-      handles.priorityIterator()
-    }
+    val allHandles = prioritySnapshotIterator()
     // two threads could be here trying to spill and creating a list of spillables
     while (allHandles.hasNext && amountToSpill < spillNeeded) {
       val handle = allHandles.next()
@@ -1903,31 +1905,81 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
   extends SpillableStore[HostSpillableHandle[_]]
     with Logging {
 
-  private[spill] var totalSize: Long = 0L
+  private val concurrentHandles =
+    java.util.concurrent.ConcurrentHashMap.newKeySet[HostSpillableHandle[_]]()
+  private val totalSizeAtomic = new java.util.concurrent.atomic.AtomicLong(0L)
+
+  private[spill] def totalSize: Long = totalSizeAtomic.get()
+
+  override def numHandles: Int = concurrentHandles.size()
+
+  override def isEmpty: Boolean = concurrentHandles.isEmpty
+
+  override protected def doTrack(handle: HostSpillableHandle[_]): Boolean = {
+    concurrentHandles.add(handle)
+  }
+
+  override protected def doRemove(handle: HostSpillableHandle[_]): Boolean = {
+    concurrentHandles.remove(handle)
+  }
+
+  override protected def prioritySnapshotIterator(): util.Iterator[HostSpillableHandle[_]] = {
+    val list = new util.ArrayList[HostSpillableHandle[_]](concurrentHandles)
+    list.sort(HandleComparator)
+    list.iterator()
+  }
+
+  override def close(): Unit = {
+    val list = new util.ArrayList[HostSpillableHandle[_]](concurrentHandles)
+    concurrentHandles.clear()
+    totalSizeAtomic.set(0L)
+    list.forEach(_.close())
+  }
+
+  override def spillableSummary(): String = {
+    val handlesCopy = new util.ArrayList[HostSpillableHandle[_]](concurrentHandles)
+    var spillableHandleCount = 0L
+    var spillableHandleBytes = 0L
+    var totalHandleBytes = 0L
+    handlesCopy.forEach(handle => {
+      totalHandleBytes += handle.approxSizeInBytes
+      if (handle.spillable) {
+        spillableHandleCount += 1
+        spillableHandleBytes += handle.approxSizeInBytes
+      }
+    })
+    s"SpillableStore: ${this.getClass.getSimpleName}, " +
+      s"Total Handles: $numHandles, " +
+      s"Spillable Handles: $spillableHandleCount, " +
+      s"Total Handle Bytes: $totalHandleBytes, " +
+      s"Spillable Handle Bytes: $spillableHandleBytes"
+  }
 
   private def tryTrack(handle: HostSpillableHandle[_]): Boolean = {
-    if (maxSize.isEmpty || handle.approxSizeInBytes == 0) {
-      super.doTrack(handle)
-      // for now, keep this totalSize part, we technically
-      // do not need to track `totalSize` if we don't have a limit
-      synchronized {
-        totalSize += handle.approxSizeInBytes
+    val sz = handle.approxSizeInBytes
+    if (maxSize.isEmpty || sz == 0L) {
+      if (concurrentHandles.add(handle)) {
+        totalSizeAtomic.addAndGet(sz)
       }
       true
     } else {
-      synchronized {
-        val storeMaxSize = maxSize.get
-        if (totalSize > 0 && totalSize + handle.approxSizeInBytes > storeMaxSize) {
-          // we want to try to make room for this buffer
-          false
-        } else {
-          // it fits
-          if (super.doTrack(handle)) {
-            totalSize += handle.approxSizeInBytes
+      val storeMaxSize = maxSize.get
+      var done = false
+      var accepted = false
+      while (!done) {
+        val cur = totalSizeAtomic.get()
+        if (cur > 0L && cur + sz > storeMaxSize) {
+          done = true
+          accepted = false
+        } else if (totalSizeAtomic.compareAndSet(cur, cur + sz)) {
+          if (!concurrentHandles.add(handle)) {
+            totalSizeAtomic.addAndGet(-sz)
           }
-          true
+          done = true
+          accepted = true
         }
       }
+      accepted
     }
   }
 
@@ -1992,18 +2044,14 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
    * methods that are used by client code.
    */
   def trackNoSpill(handle: HostSpillableHandle[_]): Unit = {
-    synchronized {
-      if (doTrack(handle)) {
-        totalSize += handle.approxSizeInBytes
-      }
+    if (concurrentHandles.add(handle)) {
+      totalSizeAtomic.addAndGet(handle.approxSizeInBytes)
     }
   }
 
   override def remove(handle: HostSpillableHandle[_]): Unit = {
-    synchronized {
-      if (doRemove(handle)) {
-        totalSize -= handle.approxSizeInBytes
-      }
+    if (concurrentHandles.remove(handle)) {
+      totalSizeAtomic.addAndGet(-handle.approxSizeInBytes)
     }
   }
 

@@ -1301,30 +1301,42 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 }
 
 class BytesInFlightLimiter(maxBytesInFlight: Long) {
-  private var inFlight: Long = 0L
-  private var failureCause: Throwable = null
+  private val inFlight = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val waiters = new java.util.concurrent.atomic.AtomicInteger(0)
+  @volatile private var failureCause: Throwable = null
 
   def acquire(sz: Long): Boolean = {
-    if (sz == 0) {
+    if (sz == 0L) {
       true
     } else {
-      synchronized {
-        if (inFlight == 0 || sz + inFlight <= maxBytesInFlight) {
-          inFlight += sz
-          true
-        } else {
-          false
+      var cur = inFlight.get()
+      while (cur == 0L || cur + sz <= maxBytesInFlight) {
+        if (inFlight.compareAndSet(cur, cur + sz)) {
+          return true
         }
+        cur = inFlight.get()
       }
+      false
     }
   }
 
-  def acquireOrBlock(sz: Long): Unit = synchronized {
-    while (failureCause == null && !acquire(sz)) {
-      wait()
+  def acquireOrBlock(sz: Long): Unit = {
+    if (failureCause == null && acquire(sz)) {
+      return
     }
-    if (failureCause != null) {
-      throw new IOException("Compression batch failed; quota acquisition aborted", failureCause)
+    synchronized {
+      waiters.incrementAndGet()
+      try {
+        while (failureCause == null && !acquire(sz)) {
+          wait()
+        }
+      } finally {
+        waiters.decrementAndGet()
+      }
+      if (failureCause != null) {
+        throw new IOException(
+          "Compression batch failed; quota acquisition aborted", failureCause)
+      }
     }
   }
 
@@ -1336,20 +1348,26 @@ class BytesInFlightLimiter(maxBytesInFlight: Long) {
   // A running producer may discover that compression expanded its record. Waiting here
   // could deadlock against quota held by that same unpublished record. Charge the expansion
   // immediately; subsequent producers wait until completed records drain again.
-  private[rapids] def resizeReservation(oldSize: Long, newSize: Long): Unit = synchronized {
+  private[rapids] def resizeReservation(oldSize: Long, newSize: Long): Unit = {
     require(oldSize >= 0 && newSize >= 0)
-    inFlight += newSize - oldSize
-    notifyAll()
+    inFlight.addAndGet(newSize - oldSize)
+    if (newSize < oldSize && waiters.get() > 0) {
+      synchronized {
+        notifyAll()
+      }
+    }
   }
 
-  def release(sz: Long): Unit = synchronized {
-    inFlight -= sz
-    notifyAll()
+  def release(sz: Long): Unit = {
+    inFlight.addAndGet(-sz)
+    if (waiters.get() > 0) {
+      synchronized {
+        notifyAll()
+      }
+    }
   }
 
-  def getBytesInFlight: Long = synchronized {
-    inFlight
-  }
+  def getBytesInFlight: Long = inFlight.get()
 }
 
 abstract class RapidsShuffleThreadedReaderBase[K, C](

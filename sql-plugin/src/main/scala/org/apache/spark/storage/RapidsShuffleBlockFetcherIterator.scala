@@ -1811,6 +1811,52 @@ object RapidsShuffleBlockFetcherIterator {
     }
   }
 
+  private final class CachedFetcherConf(
+      val sparkEnv: SparkEnv,
+      val serializerManager: SerializerManager,
+      val detectCorrupt: Boolean,
+      val detectCorruptUseExtraMemory: Boolean,
+      val directLz4: Boolean,
+      val maxBytesInFlight: Long,
+      val maxReqsInFlight: Int,
+      val maxBlocksInFlightPerAddress: Int,
+      val maxReqSizeShuffleToMem: Long,
+      val maxAttemptsOnNettyOOM: Int,
+      val checksumEnabled: Boolean,
+      val checksumAlgorithm: String)
+
+  @volatile private var cachedFetcherConf: CachedFetcherConf = null
+
+  private def getFetcherConf(
+      sparkEnv: SparkEnv,
+      serializerManager: SerializerManager): CachedFetcherConf = {
+    val cached = cachedFetcherConf
+    if (TaskContext.get() != null && cached != null &&
+        (cached.sparkEnv eq sparkEnv) && (cached.serializerManager eq serializerManager)) {
+      cached
+    } else {
+      val conf = sparkEnv.conf
+      val detectCorrupt = conf.get(config.SHUFFLE_DETECT_CORRUPT)
+      val built = new CachedFetcherConf(
+        sparkEnv = sparkEnv,
+        serializerManager = serializerManager,
+        detectCorrupt = detectCorrupt,
+        detectCorruptUseExtraMemory = conf.get(config.SHUFFLE_DETECT_CORRUPT_MEMORY),
+        directLz4 = detectCorrupt && detectDirectLz4(serializerManager, sparkEnv),
+        maxBytesInFlight = conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024,
+        maxReqsInFlight = conf.get(config.REDUCER_MAX_REQS_IN_FLIGHT),
+        maxBlocksInFlightPerAddress = conf.get(config.REDUCER_MAX_BLOCKS_IN_FLIGHT_PER_ADDRESS),
+        maxReqSizeShuffleToMem = conf.get(config.MAX_REMOTE_BLOCK_SIZE_FETCH_TO_MEM),
+        maxAttemptsOnNettyOOM = conf.get(config.SHUFFLE_MAX_ATTEMPTS_ON_NETTY_OOM),
+        checksumEnabled = conf.get(config.SHUFFLE_CHECKSUM_ENABLED),
+        checksumAlgorithm = conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM))
+      if (TaskContext.get() != null) {
+        cachedFetcherConf = built
+      }
+      built
+    }
+  }
+
   def makeThreadedIterator(
       context: TaskContext,
       blockManager: BlockManager,
@@ -1821,17 +1867,14 @@ object RapidsShuffleBlockFetcherIterator {
       fetchContinuousBlocksInBatch: Boolean,
       numReaderThreads: Int): RapidsShuffleBlockFetcherIterator = {
     val isMultiThreaded = numReaderThreads > 1
-    val detectCorrupt = sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT)
-    // Require detectCorrupt so lazy FileSegmentManagedBuffer opens still convert IOException into
-    // FetchFailedException via DirectRapidsBufferReleasingInputStream.
-    val useDirectLz4 =
-      isMultiThreaded && detectCorrupt && detectDirectLz4(serializerManager, sparkEnv)
+    val fc = getFetcherConf(sparkEnv, serializerManager)
+    val useDirectLz4 = isMultiThreaded && fc.directLz4
     // In multithreaded mode, avoid synchronous main-thread 16 MiB copyStreamUpTo decompression;
     // detectCorrupt remains enabled so RapidsBufferReleasingInputStream still catches corruption.
     val detectCorruptUseExtraMemory = if (isMultiThreaded) {
       false
     } else {
-      sparkEnv.conf.get(config.SHUFFLE_DETECT_CORRUPT_MEMORY)
+      fc.detectCorruptUseExtraMemory
     }
     new RapidsShuffleBlockFetcherIterator(
       context,
@@ -1840,16 +1883,15 @@ object RapidsShuffleBlockFetcherIterator {
       sparkEnv.mapOutputTracker,
       blocksByAddress,
       serializerManager.wrapStream,
-      // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
-      sparkEnv.conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024, // 48mb default per task
-      sparkEnv.conf.get(config.REDUCER_MAX_REQS_IN_FLIGHT), // Int.MaxValue by default
-      sparkEnv.conf.get(config.REDUCER_MAX_BLOCKS_IN_FLIGHT_PER_ADDRESS),
-      sparkEnv.conf.get(config.MAX_REMOTE_BLOCK_SIZE_FETCH_TO_MEM),
-      sparkEnv.conf.get(config.SHUFFLE_MAX_ATTEMPTS_ON_NETTY_OOM),
-      detectCorrupt,
+      fc.maxBytesInFlight,
+      fc.maxReqsInFlight,
+      fc.maxBlocksInFlightPerAddress,
+      fc.maxReqSizeShuffleToMem,
+      fc.maxAttemptsOnNettyOOM,
+      fc.detectCorrupt,
       detectCorruptUseExtraMemory,
-      sparkEnv.conf.get(config.SHUFFLE_CHECKSUM_ENABLED),
-      sparkEnv.conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM),
+      fc.checksumEnabled,
+      fc.checksumAlgorithm,
       readMetrics,
       fetchContinuousBlocksInBatch,
       useDirectLz4)
