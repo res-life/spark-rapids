@@ -807,13 +807,23 @@ object GpuOverrides extends Logging {
     new DataWritingCommandRule[INPUT](doWrap, desc, tag)
   }
 
+  private lazy val exprIdentityMap:
+      java.util.IdentityHashMap[Class[_], ExprRule[_ <: Expression]] = {
+    val m = new java.util.IdentityHashMap[Class[_], ExprRule[_ <: Expression]](
+      expressions.size * 2)
+    val it = expressions.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapExpr[INPUT <: Expression](
       expr: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): BaseExprMeta[INPUT] =
-    expressions.get(expr.getClass)
-      .map(r => r.wrap(expr, conf, parent, r).asInstanceOf[BaseExprMeta[INPUT]])
-      .getOrElse(new RuleNotFoundExprMeta(expr, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): BaseExprMeta[INPUT] = {
+    val r = exprIdentityMap.get(expr.getClass)
+    if (r != null) r.wrap(expr, conf, parent, r).asInstanceOf[BaseExprMeta[INPUT]]
+    else new RuleNotFoundExprMeta(expr, conf, parent)
+  }
 
   val jsonStructReadTypes: TypeSig = (TypeSig.STRUCT + TypeSig.ARRAY +
       TypeSig.STRING + TypeSig.integral + TypeSig.fp + TypeSig.DECIMAL_128 + TypeSig.BOOLEAN +
@@ -896,13 +906,22 @@ object GpuOverrides extends Logging {
         InSubqueryShims.exprs ++ RaiseErrorShim.exprs ++
         ExternalSource.exprRules ++ SparkShimImpl.getExprs
 
+  private lazy val scanIdentityMap:
+      java.util.IdentityHashMap[Class[_], ScanRule[_ <: Scan]] = {
+    val m = new java.util.IdentityHashMap[Class[_], ScanRule[_ <: Scan]](scans.size * 2)
+    val it = scans.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapScan[INPUT <: Scan](
       scan: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): ScanMeta[INPUT] =
-    scans.get(scan.getClass)
-      .map(r => r.wrap(scan, conf, parent, r).asInstanceOf[ScanMeta[INPUT]])
-      .getOrElse(new RuleNotFoundScanMeta(scan, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): ScanMeta[INPUT] = {
+    val r = scanIdentityMap.get(scan.getClass)
+    if (r != null) r.wrap(scan, conf, parent, r).asInstanceOf[ScanMeta[INPUT]]
+    else new RuleNotFoundScanMeta(scan, conf, parent)
+  }
 
   val commonScans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]] = Seq(
     GpuOverrides.scan[CSVScan](
@@ -915,13 +934,22 @@ object GpuOverrides extends Logging {
   lazy val scans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]] =
     commonScans ++ SparkShimImpl.getScans ++ ExternalSource.getScans
 
+  private lazy val partIdentityMap:
+      java.util.IdentityHashMap[Class[_], PartRule[_ <: Partitioning]] = {
+    val m = new java.util.IdentityHashMap[Class[_], PartRule[_ <: Partitioning]](parts.size * 2)
+    val it = parts.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapPart[INPUT <: Partitioning](
       part: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): PartMeta[INPUT] =
-    parts.get(part.getClass)
-      .map(r => r.wrap(part, conf, parent, r).asInstanceOf[PartMeta[INPUT]])
-      .getOrElse(new RuleNotFoundPartMeta(part, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): PartMeta[INPUT] = {
+    val r = partIdentityMap.get(part.getClass)
+    if (r != null) r.wrap(part, conf, parent, r).asInstanceOf[PartMeta[INPUT]]
+    else new RuleNotFoundPartMeta(part, conf, parent)
+  }
 
   private val commonParts : Map[Class[_ <: Partitioning], PartRule[_ <: Partitioning]] = Seq(
     part[HashPartitioning](
@@ -954,13 +982,23 @@ object GpuOverrides extends Logging {
   val parts : Map[Class[_ <: Partitioning], PartRule[_ <: Partitioning]] =
     commonParts ++ SparkShimImpl.getPartitionings
 
+  private lazy val writeCmdIdentityMap:
+      java.util.IdentityHashMap[Class[_], DataWritingCommandRule[_ <: DataWritingCommand]] = {
+    val m = new java.util.IdentityHashMap[
+      Class[_], DataWritingCommandRule[_ <: DataWritingCommand]](dataWriteCmds.size * 2)
+    val it = dataWriteCmds.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapDataWriteCmds[INPUT <: DataWritingCommand](
       writeCmd: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): DataWritingCommandMeta[INPUT] =
-    dataWriteCmds.get(writeCmd.getClass)
-      .map(r => r.wrap(writeCmd, conf, parent, r).asInstanceOf[DataWritingCommandMeta[INPUT]])
-      .getOrElse(new RuleNotFoundDataWritingCommandMeta(writeCmd, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): DataWritingCommandMeta[INPUT] = {
+    val r = writeCmdIdentityMap.get(writeCmd.getClass)
+    if (r != null) r.wrap(writeCmd, conf, parent, r).asInstanceOf[DataWritingCommandMeta[INPUT]]
+    else new RuleNotFoundDataWritingCommandMeta(writeCmd, conf, parent)
+  }
 
   val commonDataWriteCmds: Map[Class[_ <: DataWritingCommand],
       DataWritingCommandRule[_ <: DataWritingCommand]] = Seq(
@@ -984,13 +1022,23 @@ object GpuOverrides extends Logging {
     new RunnableCommandRule[INPUT](doWrap, desc, tag)
   }
 
+  private lazy val runCmdIdentityMap:
+      java.util.IdentityHashMap[Class[_], RunnableCommandRule[_ <: RunnableCommand]] = {
+    val m = new java.util.IdentityHashMap[
+      Class[_], RunnableCommandRule[_ <: RunnableCommand]](runnableCmds.size * 2)
+    val it = runnableCmds.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapRunnableCmd[INPUT <: RunnableCommand](
       cmd: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): RunnableCommandMeta[INPUT] =
-    runnableCmds.get(cmd.getClass)
-        .map(r => r.wrap(cmd, conf, parent, r).asInstanceOf[RunnableCommandMeta[INPUT]])
-        .getOrElse(new RuleNotFoundRunnableCommandMeta(cmd, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): RunnableCommandMeta[INPUT] = {
+    val r = runCmdIdentityMap.get(cmd.getClass)
+    if (r != null) r.wrap(cmd, conf, parent, r).asInstanceOf[RunnableCommandMeta[INPUT]]
+    else new RuleNotFoundRunnableCommandMeta(cmd, conf, parent)
+  }
 
   val commonRunnableCmds: Map[Class[_ <: RunnableCommand],
     RunnableCommandRule[_ <: RunnableCommand]] =
@@ -1005,13 +1053,22 @@ object GpuOverrides extends Logging {
       ExternalSource.runnableCmds ++
       SparkShimImpl.getRunnableCmds
 
+  private lazy val execIdentityMap:
+      java.util.IdentityHashMap[Class[_], ExecRule[_ <: SparkPlan]] = {
+    val m = new java.util.IdentityHashMap[Class[_], ExecRule[_ <: SparkPlan]](execs.size * 2)
+    val it = execs.iterator
+    while (it.hasNext) { val kv = it.next(); m.put(kv._1, kv._2) }
+    m
+  }
+
   def wrapPlan[INPUT <: SparkPlan](
       plan: INPUT,
       conf: RapidsConf,
-      parent: Option[RapidsMeta[_, _, _]]): SparkPlanMeta[INPUT]  =
-    execs.get(plan.getClass)
-      .map(r => r.wrap(plan, conf, parent, r).asInstanceOf[SparkPlanMeta[INPUT]])
-      .getOrElse(new RuleNotFoundSparkPlanMeta(plan, conf, parent))
+      parent: Option[RapidsMeta[_, _, _]]): SparkPlanMeta[INPUT] = {
+    val r = execIdentityMap.get(plan.getClass)
+    if (r != null) r.wrap(plan, conf, parent, r).asInstanceOf[SparkPlanMeta[INPUT]]
+    else new RuleNotFoundSparkPlanMeta(plan, conf, parent)
+  }
 
   val commonExecs: Map[Class[_ <: SparkPlan], ExecRule[_ <: SparkPlan]] =
     GpuExecOverrides.rules.collect {
