@@ -1161,9 +1161,33 @@ class RapidsConf(conf: Map[String, String]) extends Logging {
     "spark.rapids.sql.optimizer.gpu.exec.UnionExec" -> "0"
   )
 
+  private[this] val operatorOverrides: java.util.HashMap[String, java.lang.Boolean] = {
+    var m: java.util.HashMap[String, java.lang.Boolean] = null
+    val it = conf.iterator
+    while (it.hasNext) {
+      val kv = it.next()
+      val k = kv._1
+      if (k.startsWith("spark.rapids.sql.exec.") ||
+          k.startsWith("spark.rapids.sql.expression.") ||
+          k.startsWith("spark.rapids.sql.input.") ||
+          k.startsWith("spark.rapids.sql.output.") ||
+          k.startsWith("spark.rapids.sql.format.") ||
+          k.startsWith("spark.rapids.sql.partitioning.") ||
+          k.startsWith("spark.rapids.sql.command.")) {
+        if (m == null) m = new java.util.HashMap[String, java.lang.Boolean]()
+        m.put(k, java.lang.Boolean.valueOf(toBoolean(kv._2, k)))
+      }
+    }
+    m
+  }
+
   def isOperatorEnabled(key: String, incompat: Boolean, isDisabledByDefault: Boolean): Boolean = {
-    val default = !(isDisabledByDefault || incompat) || (incompat && isIncompatEnabled)
-    conf.get(key).map(toBoolean(_, key)).getOrElse(default)
+    val ov = operatorOverrides
+    if (ov != null) {
+      val v = ov.get(key)
+      if (v != null) return v.booleanValue()
+    }
+    !(isDisabledByDefault || incompat) || (incompat && isIncompatEnabled)
   }
 
   /**
