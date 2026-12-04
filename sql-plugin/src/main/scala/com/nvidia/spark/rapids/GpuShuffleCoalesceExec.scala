@@ -22,7 +22,7 @@ import java.util.concurrent.{Future, TimeUnit}
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 
-import ai.rapids.cudf.{DeviceMemoryBuffer, HostMemoryBuffer, JCudfSerialization,
+import ai.rapids.cudf.{DeviceMemoryBuffer, JCudfSerialization,
   MemoryBuffer, NvtxColor, NvtxRange}
 import ai.rapids.cudf.JCudfSerialization.HostConcatResult
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -45,6 +45,7 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -431,9 +432,10 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
         acc + skt.header.getTotalDataLen + skt.header.getSerializedSize
       }
       val offsetsBufSize = 8L * (spillables.length + 1)
-      val dataHostBuf = HostMemoryBuffer.allocate(dataBufSize)
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+      val dataHostBuf = HostAlloc.alloc(dataBufSize, taskMetrics = taskMetrics)
       val hostBuffers = closeOnExcept(dataHostBuf) { _ =>
-        KudoBuffers(dataHostBuf, HostMemoryBuffer.allocate(offsetsBufSize))
+        KudoBuffers(dataHostBuf, HostAlloc.alloc(offsetsBufSize, taskMetrics = taskMetrics))
       }
       withResource(hostBuffers) { case KudoBuffers(dataHost, offsetsHost) =>
         var currentOffset = 0L

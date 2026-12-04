@@ -439,22 +439,39 @@ class GpuTaskMetrics extends Serializable with Logging {
 object GpuTaskMetrics extends Logging {
   private val taskLevelMetrics = new ConcurrentHashMap[Long, GpuTaskMetrics]()
 
-  private val hostBytesAllocated = new AtomicLong(0)
   private val pageableBytesAllocated = new AtomicLong(0)
   private val pinnedBytesAllocated = new AtomicLong(0)
   private val diskBytesAllocated = new AtomicLong(0)
 
-  private def incHostBytesAllocated(bytes: Long, isPinned: Boolean): Unit = {
-    hostBytesAllocated.addAndGet(bytes)
-    if (isPinned) {
+  private def updateMax(target: AtomicLong, value: Long): Unit = {
+    var current = target.get()
+    while (value > current && !target.compareAndSet(current, value)) {
+      current = target.get()
+    }
+  }
+
+  def getHostBytesAllocated: Long = pinnedBytesAllocated.get() + pageableBytesAllocated.get()
+
+  def incHostBytesAllocated(
+      bytes: Long,
+      isPinned: Boolean,
+      taskMetrics: GpuTaskMetrics): Unit = {
+    val newPoolTotal = if (isPinned) {
       pinnedBytesAllocated.addAndGet(bytes)
     } else {
       pageableBytesAllocated.addAndGet(bytes)
     }
+    if (taskMetrics != null) {
+      val otherPoolTotal = if (isPinned) {
+        pageableBytesAllocated.get()
+      } else {
+        pinnedBytesAllocated.get()
+      }
+      taskMetrics.updateHostBytesPeak(newPoolTotal + otherPoolTotal, newPoolTotal, isPinned)
+    }
   }
 
-  private def decHostBytesAllocated(bytes: Long, isPinned: Boolean): Unit = {
-    hostBytesAllocated.addAndGet(-bytes)
+  def decHostBytesAllocated(bytes: Long, isPinned: Boolean): Unit = {
     if (isPinned) {
       pinnedBytesAllocated.addAndGet(-bytes)
     } else {
@@ -483,15 +500,25 @@ object GpuTaskMetrics extends Logging {
     }
   }
 
-  def get: GpuTaskMetrics = {
+  def getRegisteredOrNull: GpuTaskMetrics = {
     val tc = TaskContext.get()
-    val metrics = if (tc != null) {
-      Option(taskLevelMetrics.get(tc.taskAttemptId()))
+    if (tc == null) {
+      null
     } else {
-      None
+      taskLevelMetrics.get(tc.taskAttemptId())
     }
+  }
+
+  /** Read the current task's semaphore wait without creating fallback metrics. */
+  def getCurrentSemWaitTime: Long = {
+    val metrics = getRegisteredOrNull
+    if (metrics == null) 0L else metrics.getSemWaitTime()
+  }
+
+  def get: GpuTaskMetrics = {
+    val metrics = getRegisteredOrNull
     // As a backstop better to not have metrics than to crash...
     // Spark does this too for regular task metrics
-    metrics.getOrElse(new GpuTaskMetrics)
+    if (metrics != null) metrics else new GpuTaskMetrics
   }
 }

@@ -29,6 +29,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.shuffle.IndexShuffleBlockResolver
 import org.apache.spark.shuffle.api.{ShuffleMapOutputWriter, ShufflePartitionWriter, WritableByteChannelWrapper}
 import org.apache.spark.shuffle.api.metadata.MapOutputCommitMessage
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.util.Utils
 
 /**
@@ -64,6 +65,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   private var partialFileHandle: Option[SpillablePartialFileHandle] = None
   private var storageInitAttempted: Boolean = false
   private var forceFileOnly: Boolean = false
+  private var taskMetrics: GpuTaskMetrics = GpuTaskMetrics.getRegisteredOrNull
 
   // Track completed partition count for predictive buffer sizing
   private var completedPartitionCount: Int = 0
@@ -133,6 +135,9 @@ class RapidsLocalDiskShuffleMapOutputWriter(
       storageInitAttempted = true
       outputTempFile = Utils.tempFileWith(outputFile)
 
+      val metrics = taskMetrics
+      taskMetrics = null
+
       // Check if file-only mode is forced
       if (forceFileOnly) {
         // Force file-only mode (e.g., for final merge operations)
@@ -150,7 +155,8 @@ class RapidsLocalDiskShuffleMapOutputWriter(
             spillFile = outputTempFile,
             priority = Long.MinValue,
             syncWrites = syncWrites,
-            capacityHintProvider = Some(capacityHintProvider))
+            capacityHintProvider = Some(capacityHintProvider),
+            taskMetrics = metrics)
           partialFileHandle = Some(handle)
           logDebug(s"Using memory-with-spill mode for shuffle $shuffleId map $mapId " +
             s"with predictive sizing (initial=${initialBufferSize / 1024 / 1024}MB, " +
@@ -219,6 +225,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   }
 
   override def abort(error: Throwable): Unit = {
+    taskMetrics = null
     partialFileHandle.foreach(_.close())
     partialFileHandle = None
     if (outputTempFile != null && outputTempFile.exists() && !outputTempFile.delete()) {
@@ -241,6 +248,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
    * Finish write phase to finalize data (called before extraction).
    */
   def finishWritePhase(): Unit = {
+    taskMetrics = null
     partialFileHandle.foreach(_.finishWrite())
   }
 

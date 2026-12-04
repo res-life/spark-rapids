@@ -16,14 +16,8 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.LongAdder
-
-import scala.collection.mutable
-
-import ai.rapids.cudf.{DefaultHostMemoryAllocator, HostMemoryAllocator, HostMemoryBuffer, MemoryBuffer, PinnedMemoryPool}
-import com.nvidia.spark.rapids.HostAlloc.bookkeepHostMemoryFree
-import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{BOOKKEEP_MEMORY, BOOKKEEP_MEMORY_CALLSTACK}
+import ai.rapids.cudf.{DefaultHostMemoryAllocator, HostMemoryAllocator, HostMemoryBuffer, MemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.BOOKKEEP_MEMORY
 import com.nvidia.spark.rapids.jni.{CpuRetryOOM, RmmSpark}
 import com.nvidia.spark.rapids.spill.SpillFramework
 
@@ -33,141 +27,21 @@ import org.apache.spark.sql.rapids.GpuTaskMetrics
 
 case class HostAllocResult(buffer: HostMemoryBuffer, isPinned: Boolean)
 
-private class HostAlloc(nonPinnedLimit: Long) extends HostMemoryAllocator with Logging {
-  private var currentNonPinnedAllocated: Long = 0L
-  private val pinnedLimit: Long = PinnedMemoryPool.getTotalPoolSizeBytes
-  // For now we are going to assume that we are the only ones calling into the pinned pool
-  // That is not really true, but should be okay.
-  private var currentPinnedAllocated: Long = 0L
-  private val isUnlimited = nonPinnedLimit < 0
-  private val isPinnedOnly = nonPinnedLimit == 0
+private[rapids] object HostSpillCoordinator extends Logging {
+  val MAX_SPILL_RETRIES: Long = 10L
+  val MAX_BLOCKING_RETRIES: Int = 1000
 
-  // Expose for usage ratio calculation
-  def getCurrentAllocated: Long = synchronized {
-    currentNonPinnedAllocated + currentPinnedAllocated
-  }
-
-  def getTotalLimit: Long = {
-    if (isUnlimited) Long.MaxValue
-    else pinnedLimit + nonPinnedLimit
-  }
-
-  /**
-   * A callback class so we know when a non-pinned host buffer was released
-   */
-  private class OnCloseCallback(ptr: Long, amount: Long) extends MemoryBuffer.EventHandler {
-    override def onClosed(refCount: Int): Unit = {
-      if (refCount == 0) {
-        releaseNonPinned(ptr, amount)
-        if (BOOKKEEP_MEMORY) {
-          bookkeepHostMemoryFree(ptr, amount)
-        }
-      }
-    }
-  }
-
-  /**
-   * A callback so we know when a pinned host buffer was released.
-   */
-  private class OnPinnedCloseCallback(ptr: Long, amount: Long) extends MemoryBuffer.EventHandler {
-    override def onClosed(refCount: Int): Unit = {
-      if (refCount == 0) {
-        releasePinned(ptr, amount)
-        if (BOOKKEEP_MEMORY) {
-          bookkeepHostMemoryFree(ptr, amount)
-        }
-      }
-    }
-  }
-
-  private def getHostAllocMetricsLogStr(metrics: GpuTaskMetrics): String = {
-    Option(TaskContext.get()).map { context =>
-      val taskId = context.taskAttemptId()
-      val totalSize = metrics.getHostBytesAllocated
-      val maxSize = metrics.getMaxHostBytesAllocated
-      s"total size for task $taskId is $totalSize, max size is $maxSize"
-    }.getOrElse("allocated memory outside of a task context")
-  }
-
-  private def releasePinned(ptr: Long, amount: Long): Unit = {
-    synchronized {
-      currentPinnedAllocated -= amount
-    }
-    val metrics = GpuTaskMetrics.get
-    metrics.decHostBytesAllocated(amount, isPinned = true)
-    logTrace(getHostAllocMetricsLogStr(metrics))
-    RmmSpark.cpuDeallocate(ptr, amount)
-  }
-
-  private def releaseNonPinned(ptr: Long, amount: Long): Unit = {
-    synchronized {
-      currentNonPinnedAllocated -= amount
-    }
-    val metrics = GpuTaskMetrics.get
-    metrics.decHostBytesAllocated(amount, isPinned = false)
-    logTrace(getHostAllocMetricsLogStr(metrics))
-    RmmSpark.cpuDeallocate(ptr, amount)
-  }
-
-  private def tryAllocPinned(amount: Long): Option[HostMemoryBuffer] = {
-    val ret = Option(PinnedMemoryPool.tryAllocate(amount))
-    ret.foreach { b =>
-      synchronized {
-        currentPinnedAllocated += amount
-      }
-      HostAlloc.addEventHandler(b, new OnPinnedCloseCallback(b.getAddress, amount))
-    }
-    ret
-  }
-
-  private def tryAllocNonPinned(amount: Long): Option[HostMemoryBuffer] = {
-    val ret = if (isUnlimited) {
-      synchronized {
-        currentNonPinnedAllocated += amount
-      }
-      Some(HostMemoryBuffer.allocateRaw(amount))
-    } else {
-      synchronized {
-        if ((currentNonPinnedAllocated + amount) <= nonPinnedLimit) {
-          currentNonPinnedAllocated += amount
-          Some(HostMemoryBuffer.allocateRaw(amount))
-        } else {
-          None
-        }
-      }
-    }
-    ret.foreach { b =>
-      HostAlloc.addEventHandler(b, new OnCloseCallback(b.getAddress, amount))
-    }
-    ret
-  }
-
-  private def canNeverSucceed(amount: Long, preferPinned: Boolean): Boolean = synchronized {
-    val pinnedFailed = (isPinnedOnly || preferPinned) && (amount > pinnedLimit)
-    val nonPinnedFailed = isPinnedOnly || (amount > nonPinnedLimit)
-    !isUnlimited && pinnedFailed && nonPinnedFailed
-  }
-
-  private def checkSize(amount: Long, preferPinned: Boolean): Unit = synchronized {
-    if (canNeverSucceed(amount, preferPinned)) {
-      throw new IllegalArgumentException(s"The amount requested $amount is larger than the " +
-          s"maximum pool size ${math.max(pinnedLimit, nonPinnedLimit)}")
-    }
-  }
-
-  private def spillAndCheckRetry(allocSize: Long, retryCount: Long): Boolean = {
-    // check arguments for good measure
+  def spillAndCheckRetry(
+      allocSize: Long,
+      retryCount: Long,
+      budget: HostMemoryBudget): Boolean = {
     require(allocSize >= 0,
       s"spillAndCheckRetry invoked with invalid allocSize $allocSize")
-
     require(retryCount >= 0,
       s"spillAndCheckRetry invoked with invalid retryCount $retryCount")
 
     val store = SpillFramework.stores.hostStore
-    val totalSize: Long = synchronized {
-      currentPinnedAllocated + currentNonPinnedAllocated
-    }
-
+    val totalSize: Long = budget.getCurrentAllocated
     val attemptMsg = if (retryCount > 0) {
       s"Attempt $retryCount"
     } else {
@@ -175,11 +49,10 @@ private class HostAlloc(nonPinnedLimit: Long) extends HostMemoryAllocator with L
     }
 
     val amountSpilled = store.spill(allocSize)
-
     if (amountSpilled == 0) {
       val shouldRetry = store.numHandles > 0
       val exhaustedMsg = s"Host store exhausted, unable to allocate $allocSize bytes. " +
-          s"Total host allocated is $totalSize bytes. $attemptMsg."
+        s"Total host allocated is $totalSize bytes. $attemptMsg."
       if (!shouldRetry) {
         logWarning(exhaustedMsg)
       } else {
@@ -191,151 +64,26 @@ private class HostAlloc(nonPinnedLimit: Long) extends HostMemoryAllocator with L
       true
     }
   }
-
-  private def tryAllocInternal(amount: Long,
-      preferPinned: Boolean,
-      blocking: Boolean): (Option[HostMemoryBuffer], Boolean) = {
-    var retryCount = 0L
-    var ret = Option.empty[HostAllocResult]
-    var shouldRetry = false
-    var shouldRetryInternal = true
-    val isRecursive = RmmSpark.preCpuAlloc(amount, blocking)
-    var allocAttemptFinishedWithoutException = false
-    try {
-      do {
-        ret = (
-          if (preferPinned) {
-            tryAllocPinned(amount).map(HostAllocResult(_, isPinned = true))
-          } else {
-            tryAllocNonPinned(amount).map(HostAllocResult(_, isPinned = false))
-          }).orElse {
-          if (preferPinned) {
-            tryAllocNonPinned(amount).map(HostAllocResult(_, isPinned = false))
-          } else {
-            tryAllocPinned(amount).map(HostAllocResult(_, isPinned = true))
-          }
-        }
-        if (ret.isEmpty) {
-          // We could not make it work so try and spill enough to make it work
-          shouldRetryInternal = spillAndCheckRetry(amount, retryCount)
-          if (shouldRetryInternal) {
-            retryCount += 1
-          }
-        }
-      } while(ret.isEmpty && shouldRetryInternal && retryCount < 10)
-      allocAttemptFinishedWithoutException = true
-    } finally {
-      ret match {
-        case Some(HostAllocResult(buffer: HostMemoryBuffer, isPinned: Boolean)) =>
-          val metrics = GpuTaskMetrics.get
-          metrics.incHostBytesAllocated(amount, isPinned)
-          if (BOOKKEEP_MEMORY) {
-            HostAlloc.bookkeepHostMemoryAlloc(buffer.getAddress, amount)
-          }
-          // Check retry coverage for host memory allocation
-          AllocationRetryCoverageTracker.checkHostAllocation()
-          logTrace(getHostAllocMetricsLogStr(metrics))
-          RmmSpark.postCpuAllocSuccess(buffer.getAddress, amount, blocking, isRecursive)
-        case None =>
-          // shouldRetry should indicate if spill did anything for us and we should try again.
-          shouldRetry = RmmSpark.postCpuAllocFailed(allocAttemptFinishedWithoutException,
-            blocking, isRecursive)
-      }
-    }
-    (ret.map(_.buffer), shouldRetry)
-  }
-
-  def tryAlloc(amount: Long, preferPinned: Boolean = true): Option[HostMemoryBuffer] = {
-    if (canNeverSucceed(amount, preferPinned)) {
-      return None
-    }
-    var shouldRetry = true
-    var ret = Option.empty[HostMemoryBuffer]
-    while (shouldRetry) {
-      val (r, sr) = tryAllocInternal(amount, preferPinned, blocking = false)
-      ret = r
-      shouldRetry = sr
-    }
-    ret
-  }
-
-  def alloc(amount: Long, preferPinned: Boolean = true): HostMemoryBuffer = {
-    checkSize(amount, preferPinned)
-    var ret = Option.empty[HostMemoryBuffer]
-    var count = 0
-    while (ret.isEmpty && count < 1000) {
-      val (r, _) = tryAllocInternal(amount, preferPinned, blocking = true)
-      ret = r
-      count += 1
-    }
-    if (ret.isEmpty) {
-      // This can happen if someone broke the rules and not all host memory is
-      // spillable when doing an allocation, like if not all of the code has
-      // been updated yet.
-      throw new CpuRetryOOM("Could not complete allocation after 1000 retries")
-    }
-    ret.get
-  }
-
-  override def allocate(amount: Long, preferPinned: Boolean): HostMemoryBuffer =
-    alloc(amount, preferPinned)
-
-  override def allocate(amount: Long): HostMemoryBuffer =
-    alloc(amount)
 }
 
-/**
- * A new API for host memory allocation. This can be used to limit the amount of host memory.
- */
-object HostAlloc extends Logging {
-  private var singleton: HostAlloc = new HostAlloc(-1)
-
-  private def getSingleton: HostAlloc = synchronized {
-    singleton
-  }
-
-  def initialize(nonPinnedLimit: Long): Unit = synchronized {
-    singleton = new HostAlloc(nonPinnedLimit)
-    DefaultHostMemoryAllocator.set(singleton)
-  }
-
-  def tryAlloc(amount: Long, preferPinned: Boolean = true): Option[HostMemoryBuffer] = {
-    getSingleton.tryAlloc(amount, preferPinned)
-  }
-
-  def alloc(amount: Long, preferPinned: Boolean = true): HostMemoryBuffer = {
-    getSingleton.alloc(amount, preferPinned)
-  }
-
-  /**
-   * Get current host memory usage ratio (0.0 to 1.0).
-   * Returns current allocated / limit.
-   */
-  def getUsageRatio(): Double = {
-    val alloc = getSingleton
-    val currentAllocated = alloc.getCurrentAllocated
-    val totalLimit = alloc.getTotalLimit
-    if (totalLimit == Long.MaxValue) {
-      0.0  // Unlimited, consider as 0% used
-    } else {
-      currentAllocated.toDouble / totalLimit.toDouble
+private[rapids] object HostBufferEventHandlers {
+  def setInitialEventHandler(
+      buff: HostMemoryBuffer,
+      handler: MemoryBuffer.EventHandler): Unit = {
+    val previous = buff.setEventHandler(handler)
+    if (previous != null) {
+      buff.setEventHandler(MultiEventHandler(previous, handler))
     }
   }
 
-  /**
-   * Check if host memory usage is below the given threshold (0.0 to 1.0).
-   */
-  def isUsageBelowThreshold(threshold: Double): Boolean = {
-    getUsageRatio() < threshold
-  }
-
-  def addEventHandler(buff: HostMemoryBuffer,
-                      handler: MemoryBuffer.EventHandler): HostMemoryBuffer = {
+  def addEventHandler(
+      buff: HostMemoryBuffer,
+      handler: MemoryBuffer.EventHandler): HostMemoryBuffer = {
     buff.synchronized {
-      val previous = Option(buff.getEventHandler)
-      val handlerToSet = previous.map { p =>
-        MultiEventHandler(p, handler)
-      }.getOrElse {
+      val previous = buff.getEventHandler
+      val handlerToSet = if (previous != null) {
+        MultiEventHandler(previous, handler)
+      } else {
         handler
       }
       buff.setEventHandler(handlerToSet)
@@ -360,8 +108,9 @@ object HostAlloc extends Logging {
     }
   }
 
-  def removeEventHandler(buff: HostMemoryBuffer,
-                         handler: MemoryBuffer.EventHandler): HostMemoryBuffer = {
+  def removeEventHandler(
+      buff: HostMemoryBuffer,
+      handler: MemoryBuffer.EventHandler): HostMemoryBuffer = {
     buff.synchronized {
       val newHandler = buff.getEventHandler match {
         case multi: MultiEventHandler =>
@@ -374,8 +123,9 @@ object HostAlloc extends Logging {
     }
   }
 
-  private def findEventHandlerInternal[K](handler: MemoryBuffer.EventHandler,
-    eh: PartialFunction[MemoryBuffer.EventHandler, K]): Option[K] = handler match {
+  private def findEventHandlerInternal[K](
+      handler: MemoryBuffer.EventHandler,
+      eh: PartialFunction[MemoryBuffer.EventHandler, K]): Option[K] = handler match {
     case multi: MultiEventHandler =>
       findEventHandlerInternal(multi.a, eh)
         .orElse(findEventHandlerInternal(multi.b, eh))
@@ -384,15 +134,20 @@ object HostAlloc extends Logging {
   }
 
   def findEventHandler[K](buff: HostMemoryBuffer)(
-    eh: PartialFunction[MemoryBuffer.EventHandler, K]): Option[K] = {
+      eh: PartialFunction[MemoryBuffer.EventHandler, K]): Option[K] = {
     buff.synchronized {
       findEventHandlerInternal(buff.getEventHandler, eh)
     }
   }
 
-  private case class MultiEventHandler(a: MemoryBuffer.EventHandler,
-                                       b: MemoryBuffer.EventHandler)
+  private case class MultiEventHandler(
+      a: MemoryBuffer.EventHandler,
+      b: MemoryBuffer.EventHandler)
     extends MemoryBuffer.EventHandler {
+    override def invokeOnlyOnFinalClose(): Boolean = {
+      a.invokeOnlyOnFinalClose && b.invokeOnlyOnFinalClose
+    }
+
     override def onClosed(i: Int): Unit = {
       var t: Option[Throwable] = None
       try {
@@ -417,77 +172,495 @@ object HostAlloc extends Logging {
       }
     }
   }
+}
 
+private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLimit: Long)
+    extends HostMemoryAllocator with Logging {
+  protected val budget: HostMemoryBudget = new HostMemoryBudget(
+    PinnedMemoryPool.getTotalPoolSizeBytes,
+    pageableLimit,
+    nonPinnedLimit)
+
+  def getCurrentAllocated: Long = budget.getCurrentAllocated
+
+  def getTotalLimit: Long = budget.totalLimit
+
+  def getPinnedAllocated: Long = budget.getPinnedAllocated
+
+  def getPageableAllocated: Long = budget.getPageableAllocated
+
+  def getRawAllocated: Long = budget.getRawAllocated
+
+  private class OnRawCloseCallback(ptr: Long, amount: Long)
+      extends MemoryBuffer.EventHandler {
+    override def invokeOnlyOnFinalClose(): Boolean = true
+
+    override def onClosed(refCount: Int): Unit = {
+      if (refCount == 0) {
+        releaseRawAllocation(ptr, amount)
+        HostMemoryDebugBookkeeper.onFree(ptr, amount)
+      }
+    }
+  }
+
+  private class OnPinnedCloseCallback(ptr: Long, amount: Long)
+      extends MemoryBuffer.EventHandler {
+    override def invokeOnlyOnFinalClose(): Boolean = true
+
+    override def onClosed(refCount: Int): Unit = {
+      if (refCount == 0) {
+        releasePinned(ptr, amount)
+        HostMemoryDebugBookkeeper.onFree(ptr, amount)
+      }
+    }
+  }
+
+  private def getHostAllocMetricsLogStr(metrics: GpuTaskMetrics): String = {
+    val totalSize = GpuTaskMetrics.getHostBytesAllocated
+    Option(TaskContext.get()).map { context =>
+      val taskId = context.taskAttemptId()
+      if (metrics != null) {
+        val maxSize = metrics.getMaxHostBytesAllocated
+        s"total size for task $taskId is $totalSize, max size is $maxSize"
+      } else {
+        s"total size for task $taskId is $totalSize, no task metrics registered"
+      }
+    }.getOrElse {
+      if (metrics != null) {
+        val maxSize = metrics.getMaxHostBytesAllocated
+        s"allocated memory outside of a task context (total size $totalSize, max size $maxSize)"
+      } else {
+        s"allocated memory outside of a task context (total size $totalSize)"
+      }
+    }
+  }
+
+  private def notifyCpuDeallocateIfNeeded(ptr: Long, amount: Long): Unit = {
+    RmmSpark.cpuReleaseFence()
+    if (!RmmSpark.canSkipCpuRmmFastPath()) {
+      RmmSpark.cpuDeallocate(ptr, amount)
+    }
+  }
+
+  private def releasePinned(ptr: Long, amount: Long): Unit = {
+    budget.releasePinned(amount)
+    GpuTaskMetrics.decHostBytesAllocated(amount, isPinned = true)
+    if (log.isTraceEnabled) {
+      logTrace(getHostAllocMetricsLogStr(GpuTaskMetrics.getRegisteredOrNull))
+    }
+    notifyCpuDeallocateIfNeeded(ptr, amount)
+  }
+
+  protected final def releaseNonPinned(ptr: Long, amount: Long): Unit = {
+    GpuTaskMetrics.decHostBytesAllocated(amount, isPinned = false)
+    if (log.isTraceEnabled) {
+      logTrace(getHostAllocMetricsLogStr(GpuTaskMetrics.getRegisteredOrNull))
+    }
+    notifyCpuDeallocateIfNeeded(ptr, amount)
+  }
+
+  private def releaseRawAllocation(ptr: Long, amount: Long): Unit = {
+    budget.releaseRaw(amount)
+    releaseNonPinned(ptr, amount)
+  }
+
+  protected final def trackPageableAllocation(amount: Long): Unit = {
+    budget.recordPageable(amount)
+  }
+
+  protected final def untrackPageableAllocation(amount: Long): Unit = {
+    budget.releasePageable(amount)
+  }
+
+  protected final def releasePageableAllocation(ptr: Long, amount: Long): Unit = {
+    budget.releasePageable(amount)
+    releaseNonPinned(ptr, amount)
+  }
+
+  private def tryAllocPinned(amount: Long): HostMemoryBuffer = {
+    if (budget.pinnedLimit == 0L) {
+      null
+    } else {
+      val b = PinnedMemoryPool.tryAllocate(amount)
+      if (b != null) {
+        budget.recordPinned(amount)
+        try {
+          HostBufferEventHandlers.setInitialEventHandler(
+            b, new OnPinnedCloseCallback(b.getAddress, amount))
+        } catch {
+          case t: Throwable =>
+            budget.releasePinned(amount)
+            b.close()
+            throw t
+        }
+      }
+      b
+    }
+  }
+
+  protected def tryAllocNonPinned(amount: Long): HostMemoryBuffer = {
+    if (!budget.tryReserveRaw(amount)) {
+      null
+    } else {
+      val buf = try {
+        HostMemoryBuffer.allocateRaw(amount)
+      } catch {
+        case t: Throwable =>
+          budget.releaseRaw(amount)
+          throw t
+      }
+      try {
+        HostBufferEventHandlers.setInitialEventHandler(
+          buf, new OnRawCloseCallback(buf.getAddress, amount))
+      } catch {
+        case t: Throwable =>
+          budget.releaseRaw(amount)
+          buf.close()
+          throw t
+      }
+      buf
+    }
+  }
+
+  private def recordSuccessfulAlloc(
+      buffer: HostMemoryBuffer,
+      amount: Long,
+      isPinned: Boolean,
+      taskMetrics: GpuTaskMetrics): Unit = {
+    val metrics = if (taskMetrics != null) {
+      taskMetrics
+    } else {
+      GpuTaskMetrics.getRegisteredOrNull
+    }
+    GpuTaskMetrics.incHostBytesAllocated(amount, isPinned, metrics)
+    HostMemoryDebugBookkeeper.onAlloc(buffer.getAddress, amount)
+    if (log.isTraceEnabled) {
+      logTrace(getHostAllocMetricsLogStr(metrics))
+    }
+  }
+
+  private def tryAllocBackingFast(
+      amount: Long,
+      preferPinned: Boolean,
+      taskMetrics: GpuTaskMetrics): HostMemoryBuffer = {
+    var buffer: HostMemoryBuffer = null
+    var isPinned = false
+    if (preferPinned) {
+      buffer = tryAllocPinned(amount)
+      if (buffer != null) {
+        isPinned = true
+      } else {
+        buffer = tryAllocNonPinned(amount)
+      }
+    } else {
+      buffer = tryAllocNonPinned(amount)
+      if (buffer == null) {
+        buffer = tryAllocPinned(amount)
+        isPinned = buffer != null
+      }
+    }
+    if (buffer != null) {
+      recordSuccessfulAlloc(buffer, amount, isPinned, taskMetrics)
+    }
+    buffer
+  }
+
+  private def allocSlowLoop(
+      amount: Long,
+      preferPinned: Boolean,
+      blocking: Boolean,
+      taskMetrics: GpuTaskMetrics): HostMemoryBuffer = {
+    RmmSpark.enterCpuSlowPath()
+    try {
+      var buffer: HostMemoryBuffer = null
+      var shouldRetry = true
+      var count = 0
+      while (buffer == null && shouldRetry &&
+          (!blocking || count < HostSpillCoordinator.MAX_BLOCKING_RETRIES)) {
+        count += 1
+        var retryCount = 0L
+        var isPinned = false
+        var shouldRetryInternal = true
+        val isRecursive = RmmSpark.preCpuAlloc(amount, blocking)
+        var allocAttemptFinishedWithoutException = false
+        try {
+          do {
+            if (preferPinned) {
+              buffer = tryAllocPinned(amount)
+              if (buffer != null) {
+                isPinned = true
+              } else {
+                buffer = tryAllocNonPinned(amount)
+                isPinned = false
+              }
+            } else {
+              buffer = tryAllocNonPinned(amount)
+              if (buffer != null) {
+                isPinned = false
+              } else {
+                buffer = tryAllocPinned(amount)
+                isPinned = true
+              }
+            }
+            if (buffer == null) {
+              shouldRetryInternal =
+                HostSpillCoordinator.spillAndCheckRetry(amount, retryCount, budget)
+              if (shouldRetryInternal) {
+                retryCount += 1
+              }
+            }
+          } while (buffer == null && shouldRetryInternal &&
+            retryCount < HostSpillCoordinator.MAX_SPILL_RETRIES)
+          allocAttemptFinishedWithoutException = true
+        } finally {
+          if (buffer != null) {
+            recordSuccessfulAlloc(buffer, amount, isPinned, taskMetrics)
+            RmmSpark.postCpuAllocSuccess(buffer.getAddress, amount, blocking, isRecursive)
+            shouldRetry = false
+          } else {
+            val postFailedRetry = RmmSpark.postCpuAllocFailed(
+              allocAttemptFinishedWithoutException, blocking, isRecursive)
+            shouldRetry = if (blocking) true else postFailedRetry
+          }
+        }
+      }
+      buffer
+    } finally {
+      RmmSpark.exitCpuSlowPath()
+    }
+  }
+
+  def tryAllocNoSpillWithMetrics(
+      amount: Long,
+      preferPinned: Boolean = true,
+      taskMetrics: GpuTaskMetrics = null): Option[HostMemoryBuffer] = {
+    if (budget.canNeverSucceed(amount)) {
+      None
+    } else if (RmmSpark.canSkipCpuRmmFastPath() && !BOOKKEEP_MEMORY) {
+      Option(tryAllocBackingFast(amount, preferPinned, taskMetrics))
+    } else {
+      val isRecursive = RmmSpark.preCpuAlloc(amount, false)
+      var buffer: HostMemoryBuffer = null
+      var isPinned = false
+      var allocFinishedWithoutException = false
+      try {
+        if (preferPinned) {
+          buffer = tryAllocPinned(amount)
+          if (buffer != null) {
+            isPinned = true
+          } else {
+            buffer = tryAllocNonPinned(amount)
+          }
+        } else {
+          buffer = tryAllocNonPinned(amount)
+          if (buffer == null) {
+            buffer = tryAllocPinned(amount)
+            isPinned = buffer != null
+          }
+        }
+        allocFinishedWithoutException = true
+      } finally {
+        if (buffer != null) {
+          recordSuccessfulAlloc(buffer, amount, isPinned, taskMetrics)
+          RmmSpark.postCpuAllocSuccess(buffer.getAddress, amount, false, isRecursive)
+        } else {
+          RmmSpark.postCpuAllocFailed(allocFinishedWithoutException, false, isRecursive)
+        }
+      }
+      Option(buffer)
+    }
+  }
+
+  def tryAllocWithMetrics(
+      amount: Long,
+      preferPinned: Boolean = true,
+      taskMetrics: GpuTaskMetrics = null): Option[HostMemoryBuffer] = {
+    if (budget.canNeverSucceed(amount)) {
+      None
+    } else {
+      val fast = if (RmmSpark.canSkipCpuRmmFastPath() && !BOOKKEEP_MEMORY) {
+        tryAllocBackingFast(amount, preferPinned, taskMetrics)
+      } else {
+        null
+      }
+      if (fast != null) {
+        Some(fast)
+      } else {
+        Option(allocSlowLoop(amount, preferPinned, blocking = false, taskMetrics))
+      }
+    }
+  }
+
+  def allocWithMetrics(
+      amount: Long,
+      preferPinned: Boolean = true,
+      taskMetrics: GpuTaskMetrics = null): HostMemoryBuffer = {
+    budget.checkSize(amount)
+    val fast = if (RmmSpark.canSkipCpuRmmFastPath() && !BOOKKEEP_MEMORY) {
+      tryAllocBackingFast(amount, preferPinned, taskMetrics)
+    } else {
+      null
+    }
+    if (fast != null) {
+      fast
+    } else {
+      val ret = allocSlowLoop(amount, preferPinned, blocking = true, taskMetrics)
+      if (ret == null) {
+        // This can happen if someone broke the rules and not all host memory is
+        // spillable when doing an allocation, like if not all of the code has
+        // been updated yet.
+        val maxRetries = HostSpillCoordinator.MAX_BLOCKING_RETRIES
+        throw new CpuRetryOOM(s"Could not complete allocation after $maxRetries retries")
+      }
+      ret
+    }
+  }
+
+  override def allocate(amount: Long, preferPinned: Boolean): HostMemoryBuffer =
+    allocWithMetrics(amount, preferPinned, null)
+
+  override def allocate(amount: Long): HostMemoryBuffer =
+    allocWithMetrics(amount, preferPinned = true, null)
+}
+
+private class RawHostAlloc(nonPinnedLimit: Long) extends HostAlloc(nonPinnedLimit, 0)
+
+private class PooledHostAlloc(nonPinnedLimit: Long, poolLimit: Long)
+    extends HostAlloc(nonPinnedLimit, poolLimit) {
+  private class OnPooledCloseCallback(ptr: Long, amount: Long)
+      extends MemoryBuffer.EventHandler {
+    override def invokeOnlyOnFinalClose(): Boolean = true
+
+    override def onClosed(refCount: Int): Unit = {
+      if (refCount == 0) {
+        releasePageableAllocation(ptr, amount)
+        HostMemoryDebugBookkeeper.onFree(ptr, amount)
+      }
+    }
+  }
+
+  override protected def tryAllocNonPinned(amount: Long): HostMemoryBuffer = {
+    // Pool sub-allocations use the reserved pool budget, not the raw budget.
+    val pooled = if (amount > 0L) PageableMemoryPool.tryAllocate(amount) else null
+    if (pooled != null) {
+      trackPageableAllocation(amount)
+      try {
+        HostBufferEventHandlers.setInitialEventHandler(
+          pooled,
+          new OnPooledCloseCallback(pooled.getAddress, amount))
+      } catch {
+        case t: Throwable =>
+          untrackPageableAllocation(amount)
+          pooled.close()
+          throw t
+      }
+      pooled
+    } else {
+      super.tryAllocNonPinned(amount)
+    }
+  }
+}
+
+/**
+ * A new API for host memory allocation. This can be used to limit the amount of host memory.
+ */
+object HostAlloc extends Logging {
+  @volatile private var singleton: HostAlloc = new RawHostAlloc(-1)
+
+  private def getSingleton: HostAlloc = singleton
+
+  def initialize(nonPinnedLimit: Long): Unit = synchronized {
+    val pageableLimit = PageableMemoryPool.getTotalPoolSizeBytes
+    singleton = if (pageableLimit > 0) {
+      new PooledHostAlloc(nonPinnedLimit, pageableLimit)
+    } else {
+      new RawHostAlloc(nonPinnedLimit)
+    }
+    DefaultHostMemoryAllocator.set(singleton)
+  }
+
+  def tryAlloc(
+      amount: Long,
+      preferPinned: Boolean = true,
+      taskMetrics: GpuTaskMetrics = null): Option[HostMemoryBuffer] = {
+    getSingleton.tryAllocWithMetrics(amount, preferPinned, taskMetrics)
+  }
 
   /**
-   * For bookkeeping host memory usage per thread
+   * Non-blocking allocation attempt that never triggers synchronous host-to-disk spill I/O.
    */
-  private trait PerThreadMemoryUsage {
-    def add(addr: Long, amount: Long, callstack: String): Unit
-    def remove(addr: Long, amount: Long): Unit
+  def tryAllocNoSpill(
+      amount: Long,
+      preferPinned: Boolean = true,
+      taskMetrics: GpuTaskMetrics = null): Option[HostMemoryBuffer] = {
+    getSingleton.tryAllocNoSpillWithMetrics(amount, preferPinned, taskMetrics)
   }
-  private class SimplePerThreadMemoryUsage extends PerThreadMemoryUsage {
-    private val totalMem: LongAdder = new LongAdder()
-    override def toString: String = s"${totalMem.sum()} bytes in total"
-    override def add(addr: Long, amount: Long, callstack: String): Unit = {
-      totalMem.add(amount)
+
+  def alloc(
+      amount: Long,
+      preferPinned: Boolean = true,
+      taskMetrics: GpuTaskMetrics = null): HostMemoryBuffer = {
+    DefaultHostMemoryAllocator.get() match {
+      case ha: HostAlloc =>
+        ha.allocWithMetrics(amount, preferPinned, taskMetrics)
+      case other if other.getClass == classOf[DefaultHostMemoryAllocator] =>
+        getSingleton.allocWithMetrics(amount, preferPinned, taskMetrics)
+      case other =>
+        other.allocate(amount, preferPinned)
     }
-    override def remove(addr: Long, amount: Long): Unit = totalMem.add(-amount)
-  }
-  private case class MemoryUsageDetail(addr: Long, amount: Long, callStack: String) {
-    override def toString: String = s"$amount bytes behind address $addr at $callStack"
   }
 
-  private class PerThreadMemoryUsageInDetails extends PerThreadMemoryUsage {
-    private val details: mutable.Map[Long, MemoryUsageDetail] = mutable.Map()
-    override def toString: String =
-      s"Total ${details.values.map(_.amount).sum} bytes from below callstacks:\n" +
-        s"${details.values.mkString("\n")}"
-
-    override def add(addr: Long, amount: Long, callstack: String): Unit =
-      details.put(addr, MemoryUsageDetail(addr, amount, callstack))
-
-    override def remove(addr: Long, amount: Long): Unit =
-      details.remove(addr)
-  }
-  private val muPerThreads = new ConcurrentHashMap[Long, PerThreadMemoryUsage]()
-  private val addr2threadId = new ConcurrentHashMap[Long, java.lang.Long]()
-
-  private def bookkeepHostMemoryAlloc(addr: Long, amount: Long): Unit = {
-    val threadId = Thread.currentThread().getId
-    HostAlloc.addr2threadId.put(addr, threadId)
-    if (BOOKKEEP_MEMORY_CALLSTACK) {
-      val mu = muPerThreads.computeIfAbsent(threadId, _ => new PerThreadMemoryUsageInDetails)
-      val callstack = Thread.currentThread().getStackTrace.mkString(" at ")
-      mu.add(addr, amount, callstack)
+  /**
+   * Get current host memory usage ratio (0.0 to 1.0).
+   * Returns current allocated / limit.
+   */
+  def getUsageRatio(): Double = {
+    val alloc = getSingleton
+    val totalLimit = alloc.getTotalLimit
+    if (totalLimit == Long.MaxValue) {
+      0.0  // Unlimited, consider as 0% used
     } else {
-      val mu = muPerThreads.computeIfAbsent(threadId, _ => new SimplePerThreadMemoryUsage)
-      mu.add(addr, amount, null)
+      alloc.getCurrentAllocated.toDouble / totalLimit.toDouble
     }
   }
 
-  private def bookkeepHostMemoryFree(ptr: Long, amount: Long) = {
-    val threadId = HostAlloc.addr2threadId.get(ptr)
-    if (threadId != null) {
-      val mu = HostAlloc.muPerThreads.get(threadId)
-      if (mu != null) {
-        mu.remove(ptr, amount)
-      } else {
-        logWarning(s"Could not find MemoryUsage for thread $threadId from address $ptr, " +
-          s"bytes: $amount")
-      }
-      HostAlloc.addr2threadId.remove(ptr)
-    } else {
-      logWarning(s"Could not find thread id for address $ptr, bytes: $amount")
-    }
+  /**
+   * Check if host memory usage is below the given threshold (0.0 to 1.0).
+   */
+  def isUsageBelowThreshold(threshold: Double): Boolean = {
+    getUsageRatio() < threshold
+  }
+
+  private[rapids] def getPinnedAllocatedBytes: Long = getSingleton.getPinnedAllocated
+
+  private[rapids] def getPageablePooledAllocatedBytes: Long = getSingleton.getPageableAllocated
+
+  private[rapids] def getRawAllocatedBytes: Long = getSingleton.getRawAllocated
+
+  private[rapids] def setInitialEventHandler(
+      buff: HostMemoryBuffer,
+      handler: MemoryBuffer.EventHandler): Unit = {
+    HostBufferEventHandlers.setInitialEventHandler(buff, handler)
+  }
+
+  def addEventHandler(
+      buff: HostMemoryBuffer,
+      handler: MemoryBuffer.EventHandler): HostMemoryBuffer = {
+    HostBufferEventHandlers.addEventHandler(buff, handler)
+  }
+
+  def removeEventHandler(
+      buff: HostMemoryBuffer,
+      handler: MemoryBuffer.EventHandler): HostMemoryBuffer = {
+    HostBufferEventHandlers.removeEventHandler(buff, handler)
+  }
+
+  def findEventHandler[K](buff: HostMemoryBuffer)(
+      eh: PartialFunction[MemoryBuffer.EventHandler, K]): Option[K] = {
+    HostBufferEventHandlers.findEventHandler(buff)(eh)
   }
 
   def getHostAllocBookkeepSummary(): String = {
-    val sb = new StringBuilder
-    sb.append("<<Host Memory Bookkeeping>>\n")
-    muPerThreads.forEach((threadId, mu) => {
-      sb.append(s"Thread with ID $threadId memory usage: ${mu.toString}\n\n")
-    })
-    sb.toString()
+    HostMemoryDebugBookkeeper.summary()
   }
 }

@@ -34,6 +34,7 @@ import com.nvidia.spark.rapids.jni.kudo.{KudoSerializer, KudoTableHeader, WriteI
 
 import org.apache.spark.TaskContext
 import org.apache.spark.serializer.{DeserializationStream, SerializationStream, Serializer, SerializerInstance}
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.{METRIC_DATA_SIZE, METRIC_SHUFFLE_DESER_STREAM_TIME, METRIC_SHUFFLE_SER_COPY_BUFFER_TIME, METRIC_SHUFFLE_SER_STREAM_TIME, METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM}
 import org.apache.spark.sql.types.{DataType, NullType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -90,10 +91,12 @@ class SerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
   extends BaseSerializedTableIterator {
   private[this] var nextHeader: Option[SerializedTableHeader] = None
   private[this] var streamClosed: Boolean = false
+  private[this] var taskMetrics: GpuTaskMetrics = GpuTaskMetrics.getRegisteredOrNull
 
   // Don't install the callback if in a unit test
   Option(TaskContext.get()).foreach { tc =>
     onTaskCompletion(tc) {
+      taskMetrics = null
       dIn.close()
       streamClosed = true
     }
@@ -109,6 +112,7 @@ class SerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
           if (header.wasInitialized) {
             nextHeader = Some(header)
           } else {
+            taskMetrics = null
             dIn.close()
             streamClosed = true
             nextHeader = None
@@ -127,7 +131,7 @@ class SerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
         // This buffer will later be concatenated into another host buffer before being
         // sent to the GPU, so no need to use pinned memory for these buffers.
         closeOnExcept(
-          HostMemoryBuffer.allocate(header.getDataLen, false)) { hostBuffer =>
+          HostAlloc.alloc(header.getDataLen, preferPinned = false, taskMetrics)) { hostBuffer =>
           JCudfSerialization.readTableIntoBuffer(dIn, header, hostBuffer)
           SerializedTableColumn.from(header, hostBuffer)
         }
@@ -711,6 +715,7 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
   extends BaseSerializedTableIterator {
   private[this] var nextHeader: Option[KudoTableHeader] = None
   private[this] var streamClosed: Boolean = false
+  private[this] var taskMetrics: GpuTaskMetrics = GpuTaskMetrics.getRegisteredOrNull
 
   // When KudoSerializedBatchIterator is often handling small kudo tables, it is more efficient
   // to use a shared HostMemoryBuffer to avoid the overhead of allocating and deallocating, check
@@ -731,6 +736,7 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
   Option(TaskContext.get()).foreach { tc =>
     onTaskCompletion(tc) {
       Seq[AutoCloseable](
+        () => taskMetrics = null,
         () => dIn.close(),
         () => streamClosed = true,
         () => sharedBuffer.map(_.close())
@@ -748,6 +754,7 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
           if (header.isDefined) {
             nextHeader = header
           } else {
+            taskMetrics = null
             dIn.close()
             sharedBuffer.foreach(_.close())
             sharedBuffer = None
@@ -764,7 +771,7 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
     withRetryNoSplit[HostMemoryBuffer] {
       // This buffer will later be concatenated into another host buffer before being
       // sent to the GPU, so no need to use pinned memory for these buffers.
-      HostMemoryBuffer.allocate(size, false)
+      HostAlloc.alloc(size, preferPinned = false, taskMetrics)
     }
   }
 

@@ -660,13 +660,16 @@ protected case class GpuParquetFileFilterHandler(
       } else if (result.isDefined && (scheme == "gs" || scheme == "gcs")) {
         taskMetrics.recordPerfioGCSBackendOnce()
       }
-      result.getOrElse(readFooterBufUsingHadoop(fileIO, filePath))
+      result.getOrElse(readFooterBufUsingHadoop(fileIO, filePath, taskMetrics))
     } else {
-      readFooterBufUsingHadoop(fileIO, filePath)
+      readFooterBufUsingHadoop(fileIO, filePath, GpuTaskMetrics.getRegisteredOrNull)
     }
   }
 
-  private def readFooterBufUsingHadoop(fileIO: RapidsFileIO, filePath: Path): HostMemoryBuffer = {
+  private def readFooterBufUsingHadoop(
+      fileIO: RapidsFileIO,
+      filePath: Path,
+      taskMetrics: GpuTaskMetrics): HostMemoryBuffer = {
     val inputFile = fileIO.newInputFile(filePath)
     // Much of this code came from the parquet_mr projects ParquetFileReader, and was modified
     // to match our needs.
@@ -683,7 +686,7 @@ protected case class GpuParquetFileFilterHandler(
       // falls back to the default RapidsInputFile.readTail (open + seek + read).
       val trailerLen = FOOTER_LENGTH_SIZE + MAGIC.length
       val (footerLength, trailerMagic) = withResource(
-          HostAlloc.alloc(trailerLen, preferPinned = false)) { trailerBuf =>
+          HostAlloc.alloc(trailerLen, preferPinned = false, taskMetrics)) { trailerBuf =>
         inputFile.readTail(trailerLen, trailerBuf)
         val view = trailerBuf.asByteBuffer(0, trailerLen).order(ByteOrder.LITTLE_ENDIAN)
         val len = view.getInt()
@@ -699,7 +702,9 @@ protected case class GpuParquetFileFilterHandler(
           s"the file: $footerIndex")
       }
       val hmbLength = (fileLen - footerIndex).toInt
-      closeOnExcept(HostAlloc.alloc(hmbLength + MAGIC.length, preferPinned = false)) { outBuffer =>
+      closeOnExcept(
+          HostAlloc.alloc(hmbLength + MAGIC.length, preferPinned = false, taskMetrics)) {
+        outBuffer =>
         // Buffer layout:
         //   [MAGIC at offset 0] + [file[footerIndex .. fileLen) at offset MAGIC.length]
         outBuffer.asByteBuffer(0, MAGIC.length).put(MAGIC)
@@ -2075,6 +2080,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       column: ColumnChunkMetaData): Unit = {
     val endPos = column.getStartingPos + column.getTotalSize
     in.seek(column.getStartingPos)
+    val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
     var inData: Option[HostMemoryBuffer] = None
     try {
       while (in.getPos != endPos) {
@@ -2086,7 +2092,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
         Util.writePageHeader(pageHeader, out)
         if (inData.map(_.getLength).getOrElse(0L) < compressedSize) {
           inData.foreach(_.close())
-          inData = Some(HostMemoryBuffer.allocate(compressedSize, false))
+          inData = Some(HostAlloc.alloc(compressedSize, preferPinned = false, taskMetrics))
         }
         inData.foreach { compressedBuffer =>
           in.read(compressedBuffer, compressedSize)
@@ -2106,6 +2112,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       column: ColumnChunkMetaData): Unit = {
     val endPos = column.getStartingPos + column.getTotalSize
     in.seek(column.getStartingPos)
+    val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
     var inData: Option[HostMemoryBuffer] = None
     try {
       withResource(new ZstdDecompressCtx()) { ctx =>
@@ -2118,7 +2125,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
           Util.writePageHeader(pageHeader, out)
           if (inData.map(_.getLength).getOrElse(0L) < compressedSize) {
             inData.foreach(_.close())
-            inData = Some(HostMemoryBuffer.allocate(compressedSize, false))
+            inData = Some(HostAlloc.alloc(compressedSize, preferPinned = false, taskMetrics))
           }
           inData.foreach { compressedBuffer =>
             in.read(compressedBuffer, compressedSize)
@@ -2139,6 +2146,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       column: ColumnChunkMetaData): Unit = {
     val endPos = column.getStartingPos + column.getTotalSize
     in.seek(column.getStartingPos)
+    val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
     var inData: Option[HostMemoryBuffer] = None
     val codecBufferSize = conf.getInt(
       ParquetOutputFormat.PAGE_SIZE, ParquetWriter.DEFAULT_PAGE_SIZE)
@@ -2199,7 +2207,7 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
               val oldInData = inData
               inData = None
               oldInData.foreach(_.close())
-              inData = Some(HostMemoryBuffer.allocate(compressedDataSize, false))
+              inData = Some(HostAlloc.alloc(compressedDataSize, preferPinned = false, taskMetrics))
             }
             inData.foreach { compressedBuffer =>
               in.read(compressedBuffer, compressedDataSize)
@@ -2320,8 +2328,9 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       }
 
       val estTotalSize = calculateParquetOutputSize(blocks, clippedSchema)
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
       val outHostBuf = withRetryNoSplit[HostMemoryBuffer] {
-        HostMemoryBuffer.allocate(estTotalSize)
+        HostAlloc.alloc(estTotalSize, taskMetrics = taskMetrics)
       }
       closeOnExcept(outHostBuf) { hmb =>
         val out = new HostMemoryOutputStream(hmb)
@@ -2963,8 +2972,9 @@ abstract class AbstractMultiFileCloudParquetPartitionReader(
           hmbInfo.close()
         }
       }
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
       if (buffers.isEmpty) {
-        closeOnExcept(HostMemoryBuffer.allocate(PARQUET_MAGIC.size)) { hmb =>
+        closeOnExcept(HostAlloc.alloc(PARQUET_MAGIC.size, taskMetrics = taskMetrics)) { hmb =>
           hmb.setBytes(0, PARQUET_MAGIC, 0, PARQUET_MAGIC.size);
           buffers += hmb
         }
@@ -2972,7 +2982,7 @@ abstract class AbstractMultiFileCloudParquetPartitionReader(
       // using all of the actual combined output blocks meta calculate what the footer size
       // will really be
       val actualFooterSize = calculateParquetFooterSize(allOutputBlocks.toSeq, schemaToUse)
-      val footerBuf = HostMemoryBuffer.allocate(actualFooterSize + 8)
+      val footerBuf = HostAlloc.alloc(actualFooterSize + 8, taskMetrics = taskMetrics)
       buffers += footerBuf
       withResource(new HostMemoryOutputStream(footerBuf)) { footerOut =>
         writeFooter(footerOut, allOutputBlocks.toSeq, schemaToUse)

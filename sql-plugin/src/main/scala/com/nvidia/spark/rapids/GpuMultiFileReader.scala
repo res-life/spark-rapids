@@ -1426,11 +1426,12 @@ abstract class MultiFileCoalescingPartitionReaderBase(
       val tasks = new java.util.ArrayList[Future[AsyncResult[(Seq[DataBlockBase], Long)]]]()
 
       val batchContext = createBatchContext(filesAndBlocks, clippedSchema)
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
       // First, estimate the output file size for the initial allocating.
       //   the estimated size should be >= size of HEAD + Blocks + FOOTER
       val initTotalSize = calculateEstimatedBlocksOutputSize(batchContext)
       val initBuf = withRetryNoSplit[HostMemoryBuffer] {
-        HostMemoryBuffer.allocate(initTotalSize)
+        HostAlloc.alloc(initTotalSize, taskMetrics = taskMetrics)
       }
       val (buffer, bufferSize, footerOffset, outBlocks) =
         closeOnExcept(initBuf) { hmb =>
@@ -1480,7 +1481,7 @@ abstract class MultiFileCoalescingPartitionReaderBase(
           withResource(new HostMemoryInputStream(buffer, footerOffset)) { in =>
             // realloc memory and copy
             val newBuf = withRetryNoSplit[HostMemoryBuffer] {
-              HostMemoryBuffer.allocate(bufferSize)
+              HostAlloc.alloc(bufferSize, taskMetrics = taskMetrics)
             }
             closeOnExcept(newBuf) { newhmb =>
               withResource(new HostMemoryOutputStream(newhmb)) { out =>

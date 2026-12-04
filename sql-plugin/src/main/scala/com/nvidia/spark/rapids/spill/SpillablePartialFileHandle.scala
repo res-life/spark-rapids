@@ -81,10 +81,12 @@ class SpillablePartialFileHandle private (
     priority: Long,
     syncWrites: Boolean,
     bufferedOutputStreamFactory: FileOutputStream => BufferedOutputStream,
-    capacityHintProvider: Option[(Long, Long) => Long])
+    capacityHintProvider: Option[(Long, Long) => Long],
+    initialTaskMetrics: GpuTaskMetrics = null)
   extends HostSpillableHandle[ai.rapids.cudf.HostMemoryBuffer] with Logging {
 
   // State management
+  @volatile private var taskMetrics: GpuTaskMetrics = initialTaskMetrics
   @volatile private var spilledToDisk: Boolean = false
   override private[spill] var host: Option[ai.rapids.cudf.HostMemoryBuffer] = None
   override val approxSizeInBytes: Long = initialCapacity
@@ -127,7 +129,7 @@ class SpillablePartialFileHandle private (
   // Initialize host buffer for MEMORY_WITH_SPILL mode
   if (storageMode == PartialFileStorageMode.MEMORY_WITH_SPILL) {
     try {
-      val buffer = ai.rapids.cudf.HostMemoryBuffer.allocate(initialCapacity, false)
+      val buffer = HostAlloc.alloc(initialCapacity, preferPinned = false, taskMetrics)
       host = Some(buffer)
       currentBufferCapacity = initialCapacity
       this.taskPriority = priority
@@ -139,6 +141,7 @@ class SpillablePartialFileHandle private (
         // Close the buffer if it was allocated before the failure so it isn't leaked.
         host.foreach(_.close())
         host = None
+        taskMetrics = null
         spilledToDisk = true
         currentBufferCapacity = 0L
     }
@@ -228,7 +231,7 @@ class SpillablePartialFileHandle private (
 
         try {
           // Allocate new larger buffer
-          val newBuffer = ai.rapids.cudf.HostMemoryBuffer.allocate(newCapacity, false)
+          val newBuffer = HostAlloc.alloc(newCapacity, preferPinned = false, taskMetrics)
           closeOnExcept(newBuffer) { _ =>
             // Copy existing data
             newBuffer.copyFromHostBuffer(0, currentBuffer, 0, writePosition)
@@ -284,6 +287,7 @@ class SpillablePartialFileHandle private (
 
     // Release buffer and switch to file mode
     SpillFramework.removeFromHostStore(this)
+    taskMetrics = null
     buffer.close()
     host = None
     spilledToDisk = true
@@ -385,6 +389,7 @@ class SpillablePartialFileHandle private (
       }
 
       writeFinished = true
+      taskMetrics = null
       totalBytesWritten = writePosition
       protectedFromSpill = false
 
@@ -872,6 +877,7 @@ class SpillablePartialFileHandle private (
           bufferedInputStream, fileInputStream, fileChannel, randomAccessFile)
 
         // Clear references
+        taskMetrics = null
         bufferedOutputStream = None
         fileOutputStream = None
         bufferedInputStream = None
@@ -995,7 +1001,8 @@ object SpillablePartialFileHandle extends Logging {
       spillFile: File,
       priority: Long = Long.MinValue,
       syncWrites: Boolean = false,
-      capacityHintProvider: Option[(Long, Long) => Long] = None):
+      capacityHintProvider: Option[(Long, Long) => Long] = None,
+      taskMetrics: GpuTaskMetrics = null):
   SpillablePartialFileHandle = {
     new SpillablePartialFileHandle(
       storageMode = PartialFileStorageMode.MEMORY_WITH_SPILL,
@@ -1006,6 +1013,7 @@ object SpillablePartialFileHandle extends Logging {
       priority = priority,
       syncWrites = syncWrites,
       bufferedOutputStreamFactory = new BufferedOutputStream(_, DEFAULT_FILE_BUFFER_SIZE),
-      capacityHintProvider = capacityHintProvider)
+      capacityHintProvider = capacityHintProvider,
+      initialTaskMetrics = taskMetrics)
   }
 }

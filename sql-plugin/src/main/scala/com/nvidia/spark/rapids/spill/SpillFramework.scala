@@ -800,7 +800,9 @@ class SpillableHostBufferHandle private (
       // add more overhead for only a handful of places in the code.
       com.nvidia.spark.rapids.jni.RmmSpark.spillRangeStart()
       try {
-        materialized = closeOnExcept(HostMemoryBuffer.allocate(sizeInBytes)) { hmb =>
+        val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+        materialized = closeOnExcept(
+            HostAlloc.alloc(sizeInBytes, taskMetrics = taskMetrics)) { hmb =>
           diskHandle.materializeToHostMemoryBuffer(hmb)
           hmb
         }
@@ -2023,7 +2025,8 @@ class SpillableHostStore(val maxSize: Option[Long] = None)
   def makeBuilder(handle: SpillableHostBufferHandle): SpillableHostBufferHandleBuilder = {
     var builder: Option[SpillableHostBufferHandleBuilder] = None
     if (handle.sizeInBytes <= maxSize.getOrElse(Long.MaxValue)) {
-      HostAlloc.tryAlloc(handle.sizeInBytes).foreach { hmb =>
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+      HostAlloc.tryAlloc(handle.sizeInBytes, taskMetrics = taskMetrics).foreach { hmb =>
         withResource(hmb) { _ =>
           if (trackInternal(handle)) {
             hmb.incRefCount()

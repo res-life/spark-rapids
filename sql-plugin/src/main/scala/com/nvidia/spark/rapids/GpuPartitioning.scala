@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, HostMemoryBuffer, Table}
+import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
@@ -27,7 +27,7 @@ import com.nvidia.spark.rapids.jni.kudo.KudoGpuSerializer
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuShuffleEnv
+import org.apache.spark.sql.rapids.{GpuShuffleEnv, GpuTaskMetrics}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 trait GpuPartitioning extends Partitioning {
@@ -222,16 +222,19 @@ trait GpuPartitioning extends Partitioning {
             s"GPU-serialized shuffle batch is ${data.getLength} bytes, exceeding the " +
             s"$maxGpuSerializedSliceBytes-byte (2GB) limit addressable by the Int " +
             s"serialized-slice offsets; reduce spark.rapids.sql.batchSizeBytes")
-          closeOnExcept(Seq(HostMemoryBuffer.allocate(data.getLength),
-            HostMemoryBuffer.allocate(offsets.getLength))) { seq =>
-            val dataHost = seq(0)
-            val offsetsHost = seq(1)
-            NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
-              dataHost.copyFromDeviceBufferAsync(data, Cuda.DEFAULT_STREAM)
-              offsetsHost.copyFromDeviceBufferAsync(offsets, Cuda.DEFAULT_STREAM)
-              Cuda.DEFAULT_STREAM.sync()
+          NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, d2hCopyTime) {
+            val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+            closeOnExcept(HostAlloc.alloc(data.getLength, taskMetrics = taskMetrics)) { dataHost =>
+              closeOnExcept(HostAlloc.alloc(offsets.getLength, taskMetrics = taskMetrics)) {
+                offsetsHost =>
+                NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
+                  dataHost.copyFromDeviceBufferAsync(data, Cuda.DEFAULT_STREAM)
+                  offsetsHost.copyFromDeviceBufferAsync(offsets, Cuda.DEFAULT_STREAM)
+                  Cuda.DEFAULT_STREAM.sync()
+                }
+                (dataHost, offsetsHost)
+              }
             }
-            (dataHost, offsetsHost)
           }
         }
       }
