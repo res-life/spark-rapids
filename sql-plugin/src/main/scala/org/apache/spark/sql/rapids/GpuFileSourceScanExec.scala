@@ -136,18 +136,60 @@ case class GpuFileSourceScanExec(
   private def isDynamicPruningFilter(e: Expression): Boolean =
     e.find(_.isInstanceOf[PlanExpression[_]]).isDefined
 
+  @transient private[this] var cachedDynamicFilesNum: Long = -1L
+  @transient private[this] var cachedDynamicFilesSize: Long = -1L
+
+  private def computeFilesNumAndSize(pds: Array[PartitionDirectory]): (Long, Long) = {
+    var num = 0L
+    var size = 0L
+    var i = 0
+    val n = pds.length
+    while (i < n) {
+      val files = pds(i).files
+      val fn = files.length
+      num += fn
+      var j = 0
+      while (j < fn) {
+        size += files(j).getLen
+        j += 1
+      }
+      i += 1
+    }
+    (num, size)
+  }
+
+  private def recordFilesNumAndSizeMetric(
+      numPartitions: Int,
+      filesNum: Long,
+      filesSize: Long,
+      static: Boolean): Unit = {
+    if (!static || !partitionFilters.exists(isDynamicPruningFilter)) {
+      driverMetrics("numFiles") = filesNum
+      driverMetrics("filesSize") = filesSize
+    } else {
+      driverMetrics("staticFilesNum") = filesNum
+      driverMetrics("staticFilesSize") = filesSize
+    }
+    if (relation.partitionSchema.nonEmpty) {
+      driverMetrics("numPartitions") = numPartitions
+    }
+  }
+
   @transient lazy val selectedPartitions: Array[PartitionDirectory] = {
     val optimizerMetadataTimeNs = relation.location.metadataOpsTimeNs.getOrElse(0L)
     val startTime = System.nanoTime()
-    val pds = relation.location.listFiles(
-        partitionFilters.filterNot(isDynamicPruningFilter), dataFilters)
+    val pdsArr = relation.location.listFiles(
+        partitionFilters.filterNot(isDynamicPruningFilter), dataFilters).toArray
+    val (filesNum, filesSize) = computeFilesNumAndSize(pdsArr)
+    cachedDynamicFilesNum = filesNum
+    cachedDynamicFilesSize = filesSize
     logDebug(s"File listing took: ${System.nanoTime() - startTime}")
-    setFilesNumAndSizeMetric(pds, true)
+    recordFilesNumAndSizeMetric(pdsArr.length, filesNum, filesSize, static = true)
     val timeTakenMs = NANOSECONDS.toMillis(
       (System.nanoTime() - startTime) + optimizerMetadataTimeNs)
     driverMetrics("metadataTime") = timeTakenMs
-    pds
-  }.toArray
+    pdsArr
+  }
 
   // We can only determine the actual partitions at runtime when a dynamic partition filter is
   // present. This is because such a filter relies on information that is only available at run
@@ -168,8 +210,31 @@ case class GpuFileSourceScanExec(
           val index = partitionColumns.indexWhere(a.name == _.name)
           BoundReference(index, partitionColumns(index).dataType, nullable = true)
       }, Nil)
-      val ret = selectedPartitions.filter(p => boundPredicate.eval(p.values))
-      setFilesNumAndSizeMetric(ret, false)
+      val allParts = selectedPartitions
+      val n = allParts.length
+      val kept = new scala.collection.mutable.ArrayBuffer[PartitionDirectory](math.min(n, 64))
+      var filesNum = 0L
+      var filesSize = 0L
+      var i = 0
+      while (i < n) {
+        val pd = allParts(i)
+        if (boundPredicate.eval(pd.values)) {
+          kept += pd
+          val files = pd.files
+          val fn = files.length
+          filesNum += fn
+          var j = 0
+          while (j < fn) {
+            filesSize += files(j).getLen
+            j += 1
+          }
+        }
+        i += 1
+      }
+      val ret = kept.toArray
+      cachedDynamicFilesNum = filesNum
+      cachedDynamicFilesSize = filesSize
+      recordFilesNumAndSizeMetric(ret.length, filesNum, filesSize, static = false)
       val timeTakenMs = (System.nanoTime() - startTime) / 1000 / 1000
       driverMetrics("pruningTime") = timeTakenMs
       ret
@@ -382,24 +447,6 @@ case class GpuFileSourceScanExec(
     Map.empty[String, GpuMetric]
   }
 
-  /** Helper for computing total number and size of files in selected partitions. */
-  private def setFilesNumAndSizeMetric(
-      partitions: Seq[PartitionDirectory],
-      static: Boolean): Unit = {
-    val filesNum = partitions.map(_.files.size.toLong).sum
-    val filesSize = partitions.map(_.files.map(_.getLen).sum).sum
-    if (!static || !partitionFilters.exists(isDynamicPruningFilter)) {
-      driverMetrics("numFiles") = filesNum
-      driverMetrics("filesSize") = filesSize
-    } else {
-      driverMetrics("staticFilesNum") = filesNum
-      driverMetrics("staticFilesSize") = filesSize
-    }
-    if (relation.partitionSchema.nonEmpty) {
-      driverMetrics("numPartitions") = partitions.length
-    }
-  }
-
   override lazy val allMetrics = Map(
     OP_TIME_NEW -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_OP_TIME_NEW),
     NUM_OUTPUT_ROWS -> createMetric(ESSENTIAL_LEVEL, DESCRIPTION_NUM_OUTPUT_ROWS),
@@ -568,14 +615,23 @@ case class GpuFileSourceScanExec(
       readFile: Option[(PartitionedFile) => Iterator[InternalRow]],
       fsRelation: HadoopFsRelation): RDD[InternalRow] = {
     val partitions = StaticPartitionShims.getPartitions(this).getOrElse {
-      val openCostInBytes = fsRelation.sparkSession.sessionState.conf.filesOpenCostInBytes
-      val maxSplitBytes =
-        FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions)
+      val dParts = dynamicallySelectedPartitions
+      val sqlConf = fsRelation.sparkSession.sessionState.conf
+      val openCostInBytes = sqlConf.filesOpenCostInBytes
+      val maxSplitBytes = if (cachedDynamicFilesNum >= 0L) {
+        val confMaxSplitBytes = sqlConf.filesMaxPartitionBytes
+        val minPartitionNum = sqlConf.filesMinPartitionNum
+          .getOrElse(fsRelation.sparkSession.sparkContext.defaultParallelism)
+        val totalBytes = cachedDynamicFilesSize + cachedDynamicFilesNum * openCostInBytes
+        val bytesPerCore = totalBytes / minPartitionNum
+        math.min(confMaxSplitBytes, math.max(openCostInBytes, bytesPerCore))
+      } else {
+        FilePartition.maxSplitBytes(fsRelation.sparkSession, dParts)
+      }
       logInfo(s"Planning scan with bin packing, max size: $maxSplitBytes bytes, " +
         s"open cost is considered as scanning $openCostInBytes bytes.")
 
-      val splitFiles = FilePartitionShims.splitFiles(dynamicallySelectedPartitions, fsRelation,
-        maxSplitBytes)
+      val splitFiles = FilePartitionShims.splitFiles(dParts, fsRelation, maxSplitBytes)
 
       FilePartitionShims.getFilePartitions(fsRelation, splitFiles, maxSplitBytes)
     }
@@ -586,8 +642,10 @@ case class GpuFileSourceScanExec(
       readFile: Option[(PartitionedFile) => Iterator[InternalRow]],
       partitions: Seq[FilePartition]): RDD[InternalRow] = {
 
-    // Prune the partition values for each partition
-    val prunedPartitions = requiredPartitionSchema.map { partSchema =>
+    // Prune the partition values for each partition (skip copy when identity)
+    val prunedPartitions = requiredPartitionSchema
+        .filter(_ != relation.partitionSchema)
+        .map { partSchema =>
       val idsAndTypes = partSchema.map(f => (relation.partitionSchema.indexOf(f), f.dataType))
       partitions.map { p =>
         val partFiles = FilePartitionShims.getFiles(p).map { pf =>
@@ -600,18 +658,29 @@ case class GpuFileSourceScanExec(
       }
     }.getOrElse(partitions)
 
-    // Update the preferred locations based on the file cache locality
+    // Update the preferred locations based on the file cache locality (zero-alloc on cache miss)
+    val locMgr = FileCacheLocalityManager.get
     val locatedPartitions = prunedPartitions.map { partition =>
-      val newFiles = FilePartitionShims.getFiles(partition).map { partFile =>
-        val cacheLocations = FileCacheLocalityManager.get.getLocations(partFile.filePath.toString)
+      val origFiles = FilePartitionShims.getFiles(partition)
+      var updatedFiles: Array[PartitionedFile] = null
+      var i = 0
+      while (i < origFiles.length) {
+        val partFile = origFiles(i)
+        val cacheLocations = locMgr.getLocations(partFile.filePath.toString)
         if (cacheLocations.nonEmpty) {
+          if (updatedFiles == null) {
+            updatedFiles = origFiles.clone()
+          }
           val newLocations = cacheLocations ++ partFile.locations
-          PartitionedFileUtilsShim.withNewLocations(partFile, newLocations)
-        } else {
-          partFile
+          updatedFiles(i) = PartitionedFileUtilsShim.withNewLocations(partFile, newLocations)
         }
+        i += 1
       }
-      FilePartitionShims.copyWithFiles(partition, newFiles)
+      if (updatedFiles != null) {
+        FilePartitionShims.copyWithFiles(partition, updatedFiles)
+      } else {
+        partition
+      }
     }
 
     if (isPerFileReadEnabled) {
