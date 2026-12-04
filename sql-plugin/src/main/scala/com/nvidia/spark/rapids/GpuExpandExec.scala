@@ -130,9 +130,8 @@ case class GpuExpandExec(
       GpuBindReferences.bindGpuReferencesTiered(pl, attributesForBind, conf, metricsMap)
     }
 
-    child.executeColumnar().mapPartitions { it =>
-      new GpuExpandIterator(boundProjections, metricsMap, preprojectIter(it))
-    }
+    GpuExpandRddExec.executeExpandRdd(
+      child.executeColumnar(), boundProjections, metricsMap, preprojectIter)
   }
 
   override protected def doExecute(): RDD[InternalRow] = {
@@ -240,5 +239,19 @@ class GpuExpandIterator(
       sb = None
     }
     projectedBatch
+  }
+}
+
+private[rapids] object GpuExpandRddExec {
+  def executeExpandRdd(
+      rdd: RDD[ColumnarBatch],
+      boundProjections: Seq[GpuTieredProject],
+      metricsMap: Map[String, GpuMetric],
+      preprojectIter: Iterator[ColumnarBatch] => Iterator[ColumnarBatch]): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, it: Iterator[ColumnarBatch]) => {
+        new GpuExpandIterator(boundProjections, metricsMap, preprojectIter(it))
+      })
   }
 }
