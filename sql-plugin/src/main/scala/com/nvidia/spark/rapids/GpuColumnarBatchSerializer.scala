@@ -192,8 +192,9 @@ class GpuColumnarBatchSerializer(metrics: Map[String, GpuMetric], dataTypes: Arr
 }
 
 private class GpuColumnarBatchSerializerInstance(metrics: Map[String, GpuMetric]) extends
-  SerializerInstance {
+  SerializerInstance with DataSizeRecorder {
   private val dataSize = metrics(METRIC_DATA_SIZE)
+  override def recordDataSize(bytes: Long): Unit = dataSize += bytes
   private val serTime = metrics(METRIC_SHUFFLE_SER_STREAM_TIME)
   private val deserTime = metrics(METRIC_SHUFFLE_DESER_STREAM_TIME)
   private val stalledByInputStream = metrics(METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM)
@@ -372,6 +373,8 @@ object SerializedTableColumn {
           sum += Option(serializedTableColumn.hostBuffer).map(_.getLength).getOrElse(0L)
         case kudo: KudoSerializedTableColumn =>
           sum += Option(kudo.spillableKudoTable).map(_.length).getOrElse(0L)
+        case gpuComp: GpuCompTableColumn =>
+          sum += gpuComp.compBytes.toLong
         case _ =>
           throw new IllegalStateException(s"Unexpected column type: ${cv.getClass}" )
       }
@@ -447,7 +450,12 @@ object PoolAwareSerializerInstance {
         }
 
       override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] = {
-        new KudoSerializedBatchIterator(dIn, deserTime, directReadable, slabPool)
+        in match {
+          case g: GpuCompBlockDetectable if g.isGpuCompBlock() =>
+            new GpuCompSerializedBatchIterator(in, g, slabPool, deserTime)
+          case _ =>
+            new KudoSerializedBatchIterator(dIn, deserTime, directReadable, slabPool)
+        }
       }
 
       override def asIterator: Iterator[Any] = {
@@ -489,8 +497,9 @@ private class KudoSerializerInstance(
     val metrics: Map[String, GpuMetric],
     val dataTypes: Array[DataType],
     val measureBufferCopyTime: Boolean
-) extends SerializerInstance with PoolAwareSerializerInstance {
+) extends SerializerInstance with PoolAwareSerializerInstance with DataSizeRecorder {
   private val dataSize = metrics(METRIC_DATA_SIZE)
+  override def recordDataSize(bytes: Long): Unit = dataSize += bytes
   private val serTime = metrics(METRIC_SHUFFLE_SER_STREAM_TIME)
   private val serCopyBufferTime = metrics(METRIC_SHUFFLE_SER_COPY_BUFFER_TIME)
   private val deserTime = metrics(METRIC_SHUFFLE_DESER_STREAM_TIME)
@@ -624,8 +633,9 @@ private class KudoSerializerInstance(
 private class KudoGpuSerializerInstance(
     val metrics: Map[String, GpuMetric],
     val dataTypes: Array[DataType],
-) extends SerializerInstance with PoolAwareSerializerInstance {
+) extends SerializerInstance with PoolAwareSerializerInstance with DataSizeRecorder {
   private val dataSize = metrics(METRIC_DATA_SIZE)
+  override def recordDataSize(bytes: Long): Unit = dataSize += bytes
   private val serTime = metrics(METRIC_SHUFFLE_SER_STREAM_TIME)
   private val deserTime = metrics(METRIC_SHUFFLE_DESER_STREAM_TIME)
   private val stalledByInputStream = metrics(METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM)

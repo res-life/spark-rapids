@@ -13,7 +13,19 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 package com.nvidia.spark.rapids;
+
+import ai.rapids.cudf.HostMemoryBuffer;
+import io.netty.buffer.ByteBuf;
+import net.jpountz.lz4.LZ4Exception;
+import net.jpountz.lz4.LZ4Factory;
+import net.jpountz.lz4.LZ4FastDecompressor;
+import net.jpountz.xxhash.XXHash32;
+import net.jpountz.xxhash.XXHashFactory;
+import org.apache.spark.network.buffer.FileSegmentManagedBuffer;
+import org.apache.spark.network.buffer.ManagedBuffer;
+import org.apache.spark.network.buffer.NettyManagedBuffer;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -24,32 +36,19 @@ import java.nio.file.StandardOpenOption;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import ai.rapids.cudf.HostMemoryBuffer;
-import io.netty.buffer.ByteBuf;
-import io.netty.buffer.ByteBufInputStream;
-import net.jpountz.lz4.LZ4Exception;
-import net.jpountz.lz4.LZ4Factory;
-import net.jpountz.lz4.LZ4SafeDecompressor;
-import net.jpountz.xxhash.XXHash32;
-import net.jpountz.xxhash.XXHashFactory;
-import org.apache.spark.network.buffer.FileSegmentManagedBuffer;
-import org.apache.spark.network.buffer.ManagedBuffer;
-import org.apache.spark.network.buffer.NettyManagedBuffer;
-
 /**
- * Zero-copy LZ4 block InputStream for shuffle reads into HostMemoryBuffer:
+ * True zero-copy LZ4 block InputStream for shuffle reads into HostMemoryBuffer:
  * - For NettyManagedBuffer (including multi-slice CompositeByteBuf), reads directly
- *   from Netty's off-heap ByteBuffer[] slices without copying the block to heap.
- * - For FileSegmentManagedBuffer, defers FileChannel.open() to the reader worker thread
- *   and reads 256 KiB sequential chunks into a pooled direct ByteBuffer.
- * - Decompresses full LZ4 blocks straight into the destination HostMemoryBuffer with
- *   full XXHash32 and concatenated-stream verification.
+ *   from Netty's off-heap ByteBuffer[] slices without copying the full block to heap.
+ * - For FileSegmentManagedBuffer, reads large 256 KiB sequential chunks into a pooled
+ *   direct ByteBuffer to avoid per-block 21-byte pread syscalls.
+ * - Decompresses full LZ4 blocks straight into the destination HostMemoryBuffer.
  */
 public final class ZeroCopyLz4InputStream extends InputStream
-    implements DirectKudoInputStreams.HostBufferReadable {
+    implements DirectKudoInputStreams.HostBufferReadable, GpuCompBlockDetectable {
 
-  private static final LZ4SafeDecompressor SAFE_DECOMP =
-      LZ4Factory.fastestInstance().safeDecompressor();
+  private static final LZ4FastDecompressor FAST_DECOMP =
+      LZ4Factory.fastestInstance().fastDecompressor();
   private static final XXHash32 FAST_XXHASH32 =
       XXHashFactory.fastestInstance().hash32();
 
@@ -61,28 +60,22 @@ public final class ZeroCopyLz4InputStream extends InputStream
 
   private static final int STAGE_POOL_MAX = 64;
   private static final int DEFAULT_STAGE_CAP = 64 * 1024;
-  private static final int STAGE_POOL_MAX_CAP = 256 * 1024;
   private static final ConcurrentLinkedQueue<ByteBuffer> STAGE_POOL = new ConcurrentLinkedQueue<>();
   private static final AtomicInteger STAGE_POOL_SIZE = new AtomicInteger(0);
 
   private static final int FILE_BUF_POOL_MAX = 64;
   private static final int FILE_BUF_CAP = 256 * 1024;
-  private static final ConcurrentLinkedQueue<ByteBuffer> FILE_BUF_POOL =
-      new ConcurrentLinkedQueue<>();
+  private static final ConcurrentLinkedQueue<ByteBuffer> FILE_BUF_POOL = new ConcurrentLinkedQueue<>();
   private static final AtomicInteger FILE_BUF_POOL_SIZE = new AtomicInteger(0);
 
-  private static final int MAX_CACHED_COMP_SCRATCH = 256 * 1024;
   private static final ThreadLocal<ByteBuffer> COMP_SCRATCH = new ThreadLocal<>();
   private static final ThreadLocal<byte[]> HEAP_COPY_BUF =
       ThreadLocal.withInitial(() -> new byte[64 * 1024]);
 
   private static ByteBuffer getCompScratch(int needed) {
-    if (needed > MAX_CACHED_COMP_SCRATCH) {
-      return ByteBuffer.allocateDirect(needed);
-    }
     ByteBuffer bb = COMP_SCRATCH.get();
     if (bb == null || bb.capacity() < needed) {
-      int cap = Math.max(64 * 1024, Integer.highestOneBit(Math.max(1, needed) - 1) << 1);
+      int cap = Math.max(64 * 1024, Integer.highestOneBit(needed - 1) << 1);
       bb = ByteBuffer.allocateDirect(cap);
       COMP_SCRATCH.set(bb);
     }
@@ -90,23 +83,19 @@ public final class ZeroCopyLz4InputStream extends InputStream
   }
 
   private static ByteBuffer borrowStage(int needed) {
-    if (needed <= STAGE_POOL_MAX_CAP) {
-      ByteBuffer bb = STAGE_POOL.poll();
-      if (bb != null) {
-        STAGE_POOL_SIZE.decrementAndGet();
-        if (bb.capacity() >= needed) {
-          bb.clear();
-          return bb;
-        }
-        // Return undersized buffer so a single larger block does not drain the pool.
-        returnStage(bb);
+    ByteBuffer bb;
+    while ((bb = STAGE_POOL.poll()) != null) {
+      STAGE_POOL_SIZE.decrementAndGet();
+      if (bb.capacity() >= needed) {
+        bb.clear();
+        return bb;
       }
     }
     return ByteBuffer.allocateDirect(Math.max(DEFAULT_STAGE_CAP, needed));
   }
 
   private static void returnStage(ByteBuffer bb) {
-    if (bb != null && bb.capacity() <= STAGE_POOL_MAX_CAP) {
+    if (bb != null && bb.capacity() <= 256 * 1024) {
       if (STAGE_POOL_SIZE.incrementAndGet() <= STAGE_POOL_MAX) {
         STAGE_POOL.offer(bb);
       } else {
@@ -142,12 +131,12 @@ public final class ZeroCopyLz4InputStream extends InputStream
   private ByteBuffer curSlice;
   private int curPos;
   private int curLimit;
-  private long slicesRemaining;
 
-  // Lazily opened buffered local FileChannel source
+  // Buffered local FileChannel source (lazily opened on readerPool thread!)
   private final boolean isFileBacked;
   private FileSegmentManagedBuffer pendingFileSeg;
   private FileChannel fileChannel;
+  private String posixFilePath;
   private long filePos;
   private long fileEnd;
   private ByteBuffer fileBuf;
@@ -156,7 +145,6 @@ public final class ZeroCopyLz4InputStream extends InputStream
 
   // Fallback InputStream (heap buffers)
   private InputStream fallbackIn;
-  private long fallbackRemaining;
 
   // Decompressed stage for partial blocks / small reads
   private ByteBuffer stage;
@@ -165,6 +153,10 @@ public final class ZeroCopyLz4InputStream extends InputStream
 
   private boolean eof;
   private boolean closed;
+  private int gpuCompState = 0; // 0=unknown, 1=raw GCP1 passthrough, -1=LZ4
+  private final byte[] peekBuf = new byte[4];
+  private int peekPos = 0;
+  private int peekLen = 0;
   private final byte[] hdrBytes = new byte[HEADER_LEN];
   private int blkMethod;
   private int blkCompLen;
@@ -173,9 +165,8 @@ public final class ZeroCopyLz4InputStream extends InputStream
 
   public ZeroCopyLz4InputStream(ManagedBuffer buf) throws IOException {
     if (buf instanceof FileSegmentManagedBuffer) {
-      FileSegmentManagedBuffer fsb = (FileSegmentManagedBuffer) buf;
-      // Defer FileChannel.open() and read-ahead to the reader worker thread.
       this.isFileBacked = true;
+      FileSegmentManagedBuffer fsb = (FileSegmentManagedBuffer) buf;
       this.pendingFileSeg = fsb;
       this.filePos = fsb.getOffset();
       this.fileEnd = fsb.getOffset() + fsb.getLength();
@@ -184,7 +175,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
     } else if (buf instanceof NettyManagedBuffer) {
       this.isFileBacked = false;
       ByteBuf nb = (ByteBuf) buf.convertToNetty();
-      boolean keepNettyBuf = false;
+      boolean accepted = false;
       try {
         int nioCount = nb.nioBufferCount();
         if (nioCount == 1) {
@@ -192,7 +183,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
           if (bb.isDirect()) {
             this.nettyBuf = nb;
             initSlices(new ByteBuffer[]{bb});
-            keepNettyBuf = true;
+            accepted = true;
           }
         } else if (nioCount > 1) {
           ByteBuffer[] arr = nb.nioBuffers();
@@ -206,21 +197,16 @@ public final class ZeroCopyLz4InputStream extends InputStream
           if (allDirect) {
             this.nettyBuf = nb;
             initSlices(arr);
-            keepNettyBuf = true;
+            accepted = true;
           }
         }
-        if (!keepNettyBuf) {
-          // Read from the duplicated ByteBuf so the original NettyManagedBuffer's readerIndex
-          // stays intact if corruption diagnosis re-reads it from byte 0.
-          this.nettyBuf = nb;
-          this.fallbackRemaining = nb.readableBytes();
-          this.fallbackIn = new ByteBufInputStream(nb);
-          keepNettyBuf = true;
-        }
       } finally {
-        if (!keepNettyBuf) {
+        if (!accepted) {
           nb.release();
         }
+      }
+      if (!accepted) {
+        this.fallbackIn = buf.createInputStream();
       }
     } else {
       this.isFileBacked = false;
@@ -228,7 +214,6 @@ public final class ZeroCopyLz4InputStream extends InputStream
       if (bb.isDirect()) {
         initSlices(new ByteBuffer[]{bb});
       } else {
-        this.fallbackRemaining = buf.size();
         this.fallbackIn = buf.createInputStream();
       }
     }
@@ -240,22 +225,7 @@ public final class ZeroCopyLz4InputStream extends InputStream
     this.curSlice = null;
     this.curPos = 0;
     this.curLimit = 0;
-    long total = 0L;
-    for (int i = 0; i < arr.length; i++) {
-      total += arr[i].remaining();
-    }
-    this.slicesRemaining = total;
     advanceSlice();
-  }
-
-  private long remainingSourceBytes() {
-    if (slices != null) {
-      return slicesRemaining;
-    } else if (isFileBacked) {
-      return (fileBufLimit - fileBufPos) + (fileEnd - filePos);
-    } else {
-      return fallbackRemaining;
-    }
   }
 
   private void advanceSlice() {
@@ -278,34 +248,22 @@ public final class ZeroCopyLz4InputStream extends InputStream
     }
   }
 
-  private void ensureFileOpened() throws IOException {
+  private int ensureFileBuf(int needed) throws IOException {
     if (pendingFileSeg != null) {
       FileSegmentManagedBuffer fsb = pendingFileSeg;
-      FileChannel fc = FileChannel.open(fsb.getFile().toPath(), StandardOpenOption.READ);
-      ByteBuffer fb;
-      try {
-        fb = borrowFileBuf();
-      } catch (Throwable t) {
-        try {
-          fc.close();
-        } catch (Throwable sup) {
-          t.addSuppressed(sup);
-        }
-        throw t;
-      }
-      this.fileChannel = fc;
-      this.fileBuf = fb;
       pendingFileSeg = null;
+      this.fileBuf = borrowFileBuf();
+      if (GpuCompShuffleJni.isAvailable()) {
+        this.posixFilePath = fsb.getFile().getPath();
+      } else {
+        this.fileChannel = FileChannel.open(fsb.getFile().toPath(), StandardOpenOption.READ);
+      }
     }
-  }
-
-  private int ensureFileBuf(int needed) throws IOException {
-    ensureFileOpened();
     int avail = fileBufLimit - fileBufPos;
     if (avail >= needed) {
       return avail;
     }
-    if (filePos >= fileEnd || fileChannel == null) {
+    if (filePos >= fileEnd || (posixFilePath == null && fileChannel == null)) {
       return avail;
     }
     if (avail > 0 && fileBufPos > 0) {
@@ -323,22 +281,36 @@ public final class ZeroCopyLz4InputStream extends InputStream
     int space = fileBuf.capacity() - fileBufLimit;
     int toRead = (int) Math.min(space, fileRem);
     if (toRead > 0) {
-      ByteBuffer dst = fileBuf.duplicate();
-      dst.position(fileBufLimit);
-      dst.limit(fileBufLimit + toRead);
-      while (dst.hasRemaining() && filePos < fileEnd) {
-        int n = fileChannel.read(dst, filePos);
-        if (n < 0) {
-          throw new EOFException("Stream ended prematurely");
+      if (posixFilePath != null) {
+        int rc = GpuCompShuffleJni.posixReadToDirectBuf(
+            posixFilePath, filePos, toRead, fileBuf, fileBufLimit);
+        if (rc == 0) {
+          filePos += toRead;
+          fileBufLimit += toRead;
+        } else {
+          throw new IOException("POSIX pread failed rc=" + rc + " for " + posixFilePath);
         }
-        filePos += n;
-        fileBufLimit += n;
+      } else {
+        ByteBuffer dst = fileBuf.duplicate();
+        dst.position(fileBufLimit);
+        dst.limit(fileBufLimit + toRead);
+        while (dst.hasRemaining() && filePos < fileEnd) {
+          int n = fileChannel.read(dst, filePos);
+          if (n < 0) {
+            break;
+          }
+          filePos += n;
+          fileBufLimit += n;
+        }
       }
     }
-    if (filePos >= fileEnd && fileChannel != null) {
-      FileChannel ch = fileChannel;
-      fileChannel = null;
-      ch.close();
+    if (filePos >= fileEnd) {
+      posixFilePath = null;
+      if (fileChannel != null) {
+        FileChannel ch = fileChannel;
+        fileChannel = null;
+        ch.close();
+      }
     }
     return fileBufLimit - fileBufPos;
   }
@@ -415,9 +387,6 @@ public final class ZeroCopyLz4InputStream extends InputStream
   }
 
   private boolean readNextBlockHeader() throws IOException {
-    if (eof) {
-      return false;
-    }
     while (true) {
       int status;
       if (slices != null) {
@@ -430,7 +399,6 @@ public final class ZeroCopyLz4InputStream extends InputStream
         if (avail >= HEADER_LEN) {
           int p = curPos;
           curPos += HEADER_LEN;
-          slicesRemaining -= HEADER_LEN;
           status = parseHeaderFromDirect(curSlice, p);
         } else {
           // Header spans slice boundary
@@ -445,7 +413,6 @@ public final class ZeroCopyLz4InputStream extends InputStream
               hdrBytes[copied + i] = curSlice.get(curPos + i);
             }
             curPos += take;
-            slicesRemaining -= take;
             copied += take;
           }
           status = parseHeaderFromBytes();
@@ -464,6 +431,12 @@ public final class ZeroCopyLz4InputStream extends InputStream
         status = parseHeaderFromDirect(fileBuf, p);
       } else {
         int got = 0;
+        if (peekPos < peekLen) {
+          int take = Math.min(HEADER_LEN, peekLen - peekPos);
+          System.arraycopy(peekBuf, peekPos, hdrBytes, 0, take);
+          peekPos += take;
+          got += take;
+        }
         while (got < HEADER_LEN) {
           int n = fallbackIn.read(hdrBytes, got, HEADER_LEN - got);
           if (n < 0) {
@@ -473,18 +446,11 @@ public final class ZeroCopyLz4InputStream extends InputStream
             }
             throw new EOFException("Stream ended prematurely");
           }
-          if (n > 0) {
-            got += n;
-            fallbackRemaining = Math.max(0L, fallbackRemaining - n);
-          }
+          got += n;
         }
         status = parseHeaderFromBytes();
       }
       if (status == HDR_OK) {
-        int payloadBytes = (blkMethod == METHOD_RAW) ? blkOrigLen : blkCompLen;
-        if (remainingSourceBytes() < payloadBytes) {
-          throw new EOFException("Stream ended prematurely");
-        }
         return true;
       }
     }
@@ -508,12 +474,13 @@ public final class ZeroCopyLz4InputStream extends InputStream
         dstDup.limit(dPos + take);
         dstDup.put(srcDup);
         curPos += take;
-        slicesRemaining -= take;
         dPos += take;
         rem -= take;
       }
     } else if (isFileBacked) {
-      ensureFileOpened();
+      if (pendingFileSeg != null) {
+        ensureFileBuf(0);
+      }
       int dPos = dstOffset;
       int rem = len;
       int avail = fileBufLimit - fileBufPos;
@@ -545,24 +512,27 @@ public final class ZeroCopyLz4InputStream extends InputStream
           dstDup.put(srcDup);
           fileBufPos += rem;
         } else {
-          // Large block: read directly from FileChannel into destination direct buffer
-          if (fileChannel == null || fileEnd - filePos < rem) {
+          // Large block: read directly into destination direct buffer (POSIX lock-free or FileChannel)
+          if (fileEnd - filePos < rem) {
             throw new EOFException("Stream ended prematurely");
           }
-          ByteBuffer dstDup = dst.duplicate();
-          dstDup.position(dPos);
-          dstDup.limit(dPos + rem);
-          while (dstDup.hasRemaining()) {
-            int n = fileChannel.read(dstDup, filePos);
-            if (n < 0) {
-              throw new EOFException("Stream ended prematurely");
+          if (posixFilePath != null) {
+            int rc = GpuCompShuffleJni.posixReadToDirectBuf(posixFilePath, filePos, rem, dst, dPos);
+            if (rc != 0) {
+              throw new EOFException("Stream ended prematurely (posix rc=" + rc + ")");
             }
-            filePos += n;
-          }
-          if (filePos >= fileEnd) {
-            FileChannel ch = fileChannel;
-            fileChannel = null;
-            ch.close();
+            filePos += rem;
+          } else {
+            ByteBuffer dstDup = dst.duplicate();
+            dstDup.position(dPos);
+            dstDup.limit(dPos + rem);
+            while (dstDup.hasRemaining()) {
+              int n = fileChannel.read(dstDup, filePos);
+              if (n < 0) {
+                throw new EOFException("Stream ended prematurely");
+              }
+              filePos += n;
+            }
           }
         }
       }
@@ -575,23 +545,16 @@ public final class ZeroCopyLz4InputStream extends InputStream
         if (n < 0) {
           throw new EOFException("Stream ended prematurely");
         }
-        if (n > 0) {
-          ByteBuffer dstDup = dst.duplicate();
-          dstDup.position(dPos);
-          dstDup.put(tmp, 0, n);
-          dPos += n;
-          rem -= n;
-          fallbackRemaining = Math.max(0L, fallbackRemaining - n);
-        }
+        ByteBuffer dstDup = dst.duplicate();
+        dstDup.position(dPos);
+        dstDup.put(tmp, 0, n);
+        dPos += n;
+        rem -= n;
       }
     }
   }
 
   private void decodeBlockDirect(ByteBuffer dst, int dstOffset) throws IOException {
-    int payloadBytes = (blkMethod == METHOD_RAW) ? blkOrigLen : blkCompLen;
-    if (remainingSourceBytes() < payloadBytes) {
-      throw new EOFException("Stream ended prematurely");
-    }
     if (blkMethod == METHOD_RAW) {
       readRawIntoDirect(dst, dstOffset, blkOrigLen);
     } else {
@@ -604,7 +567,6 @@ public final class ZeroCopyLz4InputStream extends InputStream
           src = curSlice;
           srcOff = curPos;
           curPos += blkCompLen;
-          slicesRemaining -= blkCompLen;
         } else {
           ByteBuffer scratch = getCompScratch(blkCompLen);
           readRawIntoDirect(scratch, 0, blkCompLen);
@@ -626,9 +588,8 @@ public final class ZeroCopyLz4InputStream extends InputStream
         srcOff = 0;
       }
       try {
-        int decompressed = SAFE_DECOMP.decompress(src, srcOff, blkCompLen, dst, dstOffset,
-            blkOrigLen);
-        if (decompressed != blkOrigLen) {
+        int consumed = FAST_DECOMP.decompress(src, srcOff, dst, dstOffset, blkOrigLen);
+        if (consumed != blkCompLen) {
           throw new IOException("Stream is corrupted");
         }
       } catch (LZ4Exception e) {
@@ -642,24 +603,128 @@ public final class ZeroCopyLz4InputStream extends InputStream
     }
   }
 
-  private void ensureStageCapacity(int needed) {
-    if (stage == null || stage.capacity() < needed) {
-      ByteBuffer old = stage;
-      stage = null;
-      returnStage(old);
-      stage = borrowStage(needed);
-    }
-  }
-
   private boolean refillStage() throws IOException {
     if (eof || !readNextBlockHeader()) {
       return false;
     }
-    ensureStageCapacity(blkOrigLen);
+    if (stage == null || stage.capacity() < blkOrigLen) {
+      returnStage(stage);
+      stage = borrowStage(blkOrigLen);
+    }
     decodeBlockDirect(stage, 0);
     stagePos = 0;
     stageLimit = blkOrigLen;
     return true;
+  }
+
+  @Override
+  public boolean isGpuCompBlock() throws IOException {
+    if (gpuCompState != 0) {
+      return gpuCompState == 1;
+    }
+    if (slices != null) {
+      advanceSlice();
+      if (curSlice == null) {
+        gpuCompState = -1;
+        return false;
+      }
+      int magic;
+      if (curLimit - curPos >= 4) {
+        magic = readIntLE(curSlice, curPos);
+      } else {
+        byte[] tmp = new byte[4];
+        int got = 0;
+        int si = sliceIdx;
+        ByteBuffer s = curSlice;
+        int p = curPos;
+        int l = curLimit;
+        while (got < 4 && s != null) {
+          int take = Math.min(4 - got, l - p);
+          for (int i = 0; i < take; i++) {
+            tmp[got + i] = s.get(p + i);
+          }
+          got += take;
+          p += take;
+          if (p >= l) {
+            s = null;
+            while (si < slices.length) {
+              ByteBuffer nxt = slices[si++];
+              if (nxt.position() < nxt.limit()) {
+                s = nxt;
+                p = nxt.position();
+                l = nxt.limit();
+                break;
+              }
+            }
+          }
+        }
+        if (got < 4) {
+          gpuCompState = -1;
+          return false;
+        }
+        magic = (tmp[0] & 0xFF) | ((tmp[1] & 0xFF) << 8)
+            | ((tmp[2] & 0xFF) << 16) | ((tmp[3] & 0xFF) << 24);
+      }
+      gpuCompState = (magic == GpuCompShuffleJni.MAGIC) ? 1 : -1;
+      return gpuCompState == 1;
+    } else if (isFileBacked) {
+      int avail = ensureFileBuf(4);
+      if (avail < 4) {
+        gpuCompState = -1;
+        return false;
+      }
+      int magic = readIntLE(fileBuf, fileBufPos);
+      gpuCompState = (magic == GpuCompShuffleJni.MAGIC) ? 1 : -1;
+      return gpuCompState == 1;
+    } else {
+      peekPos = 0;
+      peekLen = 0;
+      while (peekLen < 4) {
+        int n = fallbackIn.read(peekBuf, peekLen, 4 - peekLen);
+        if (n < 0) break;
+        peekLen += n;
+      }
+      if (peekLen < 4) {
+        gpuCompState = -1;
+        return false;
+      }
+      int magic = (peekBuf[0] & 0xFF) | ((peekBuf[1] & 0xFF) << 8)
+          | ((peekBuf[2] & 0xFF) << 16) | ((peekBuf[3] & 0xFF) << 24);
+      gpuCompState = (magic == GpuCompShuffleJni.MAGIC) ? 1 : -1;
+      return gpuCompState == 1;
+    }
+  }
+
+  private int readRawBytes(byte[] b, int off, int len) throws IOException {
+    if (slices != null) {
+      advanceSlice();
+      if (curSlice == null) return -1;
+      int take = Math.min(len, curLimit - curPos);
+      ByteBuffer dup = curSlice.duplicate();
+      dup.position(curPos);
+      dup.limit(curPos + take);
+      dup.get(b, off, take);
+      curPos += take;
+      return take;
+    } else if (isFileBacked) {
+      int avail = ensureFileBuf(1);
+      if (avail <= 0) return -1;
+      int take = Math.min(len, avail);
+      ByteBuffer dup = fileBuf.duplicate();
+      dup.position(fileBufPos);
+      dup.limit(fileBufPos + take);
+      dup.get(b, off, take);
+      fileBufPos += take;
+      return take;
+    } else {
+      if (peekPos < peekLen) {
+        int take = Math.min(len, peekLen - peekPos);
+        System.arraycopy(peekBuf, peekPos, b, off, take);
+        peekPos += take;
+        return take;
+      }
+      return fallbackIn.read(b, off, len);
+    }
   }
 
   @Override
@@ -668,16 +733,24 @@ public final class ZeroCopyLz4InputStream extends InputStream
     if (closed) {
       throw new IOException("Stream is closed");
     }
-    if (dst == null) {
-      throw new NullPointerException("dst is null");
-    }
-    if (dstOffset < 0 || len < 0 || dstOffset > dst.getLength()
-        || len > dst.getLength() - dstOffset) {
-      throw new IndexOutOfBoundsException(
-          "Invalid destination range: dstOffset=" + dstOffset + ", len=" + len +
-          ", dstLength=" + dst.getLength());
-    }
     if (len == 0) {
+      return;
+    }
+    if (gpuCompState == 1) {
+      ByteBuffer dstFull = dst.asByteBuffer(dstOffset, len);
+      int dPos = 0;
+      int rem = len;
+      if (peekPos < peekLen) {
+        int take = Math.min(rem, peekLen - peekPos);
+        dstFull.position(0);
+        dstFull.put(peekBuf, peekPos, take);
+        peekPos += take;
+        dPos += take;
+        rem -= take;
+      }
+      if (rem > 0) {
+        readRawIntoDirect(dstFull, dPos, rem);
+      }
       return;
     }
     ByteBuffer dstFull = dst.asByteBuffer(dstOffset, len);
@@ -706,7 +779,10 @@ public final class ZeroCopyLz4InputStream extends InputStream
         outPos += blkOrigLen;
         remaining -= blkOrigLen;
       } else {
-        ensureStageCapacity(blkOrigLen);
+        if (stage == null || stage.capacity() < blkOrigLen) {
+          returnStage(stage);
+          stage = borrowStage(blkOrigLen);
+        }
         decodeBlockDirect(stage, 0);
         ByteBuffer srcDup = stage.duplicate();
         srcDup.position(0);
@@ -722,17 +798,14 @@ public final class ZeroCopyLz4InputStream extends InputStream
   }
 
   @Override
-  public int available() {
-    if (closed) {
-      return 0;
-    }
-    return stageLimit - stagePos;
-  }
-
-  @Override
   public int read() throws IOException {
     if (closed) {
       throw new IOException("Stream is closed");
+    }
+    if (gpuCompState == 1) {
+      byte[] one = new byte[1];
+      int n = readRawBytes(one, 0, 1);
+      return n < 0 ? -1 : (one[0] & 0xFF);
     }
     if (stagePos >= stageLimit && !refillStage()) {
       return -1;
@@ -745,14 +818,11 @@ public final class ZeroCopyLz4InputStream extends InputStream
     if (closed) {
       throw new IOException("Stream is closed");
     }
-    if (b == null) {
-      throw new NullPointerException();
-    }
-    if (off < 0 || len < 0 || len > b.length - off) {
-      throw new IndexOutOfBoundsException();
-    }
     if (len == 0) {
       return 0;
+    }
+    if (gpuCompState == 1) {
+      return readRawBytes(b, off, len);
     }
     if (stagePos >= stageLimit && !refillStage()) {
       return -1;
@@ -770,49 +840,26 @@ public final class ZeroCopyLz4InputStream extends InputStream
   public void close() throws IOException {
     if (!closed) {
       closed = true;
-      pendingFileSeg = null;
-      ByteBuffer st = stage;
+      returnStage(stage);
       stage = null;
-      returnStage(st);
-      ByteBuffer fb = fileBuf;
+      returnFileBuf(fileBuf);
       fileBuf = null;
-      returnFileBuf(fb);
       slices = null;
       curSlice = null;
-      slicesRemaining = 0L;
-      fallbackRemaining = 0L;
-      ByteBuf nb = nettyBuf;
-      nettyBuf = null;
-      FileChannel fc = fileChannel;
-      fileChannel = null;
-      InputStream in = fallbackIn;
-      fallbackIn = null;
-      IOException firstIo = null;
-      try {
-        if (in != null) {
-          in.close();
-        }
-      } catch (IOException e) {
-        firstIo = e;
-      } finally {
-        try {
-          if (fc != null) {
-            fc.close();
-          }
-        } catch (IOException e) {
-          if (firstIo == null) {
-            firstIo = e;
-          } else {
-            firstIo.addSuppressed(e);
-          }
-        } finally {
-          if (nb != null) {
-            nb.release();
-          }
-        }
+      if (nettyBuf != null) {
+        ByteBuf nb = nettyBuf;
+        nettyBuf = null;
+        nb.release();
       }
-      if (firstIo != null) {
-        throw firstIo;
+      if (fileChannel != null) {
+        FileChannel fc = fileChannel;
+        fileChannel = null;
+        fc.close();
+      }
+      if (fallbackIn != null) {
+        InputStream in = fallbackIn;
+        fallbackIn = null;
+        in.close();
       }
     }
   }
