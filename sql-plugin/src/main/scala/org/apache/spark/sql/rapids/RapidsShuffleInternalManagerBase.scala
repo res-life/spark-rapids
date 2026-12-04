@@ -31,7 +31,7 @@ import com.nvidia.spark.rapids.NvtxRegistry
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
-import com.nvidia.spark.rapids.jni.kudo.OpenByteArrayOutputStream
+import com.nvidia.spark.rapids.SegmentedHostOutputStream.OwnedBuffer
 import com.nvidia.spark.rapids.shuffle.{CatalogShuffleRequestHandler, RapidsShuffleServer, RapidsShuffleTransport}
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
 
@@ -287,7 +287,100 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
   private val numPartitions = partitioner.numPartitions
   private val serializer = dep.serializer.newInstance()
   private val fileBufferSize = sparkConf.get(config.SHUFFLE_FILE_BUFFER_SIZE).toInt * 1024
+  private val slabPoolMaxSize = {
+    val entry = RapidsConf.PARTIAL_FILE_BUFFER_MAX_SIZE
+    val maxBuf = sparkConf.getOption(entry.key).map(entry.converter).getOrElse(entry.defaultValue)
+    math.min(maxBuf, 4L * 1024 * 1024).toInt
+  }
   private val limiter = new BytesInFlightLimiter(maxBytesInFlight)
+
+  private sealed trait DirectCodecMode
+  private case object DirectUncompressed extends DirectCodecMode
+  private case class DirectLz4(blockSize: Int) extends DirectCodecMode
+  private case class DirectZstd(level: Int) extends DirectCodecMode
+  private case object FallbackCodec extends DirectCodecMode
+
+  private def isSparkLz4Codec(wrapped: OutputStream): Boolean = {
+    val codecName = sparkConf.get(config.IO_COMPRESSION_CODEC).trim
+    val isBuiltInLz4 = codecName.equalsIgnoreCase("lz4") ||
+      codecName == classOf[org.apache.spark.io.LZ4CompressionCodec].getName
+    isBuiltInLz4 && wrapped.isInstanceOf[net.jpountz.lz4.LZ4BlockOutputStream]
+  }
+
+  private def isSparkZstdCodec(wrapped: OutputStream): Boolean = {
+    val codecName = sparkConf.get(config.IO_COMPRESSION_CODEC).trim
+    val isBuiltInZstd = codecName.equalsIgnoreCase("zstd") ||
+      codecName == classOf[org.apache.spark.io.ZStdCompressionCodec].getName
+    isBuiltInZstd && (
+      wrapped.isInstanceOf[java.io.BufferedOutputStream] ||
+        wrapped.getClass.getName.startsWith("com.github.luben.zstd.ZstdOutputStream"))
+  }
+
+  private val directCodecMode: DirectCodecMode = {
+    val sentinel = new OutputStream {
+      override def write(b: Int): Unit = ()
+    }
+    try {
+      val sm = blockManager.serializerManager
+      if (sm == null) {
+        FallbackCodec
+      } else {
+        val encrypted = sm.wrapForEncryption(sentinel)
+        if (encrypted ne sentinel) {
+          if (encrypted != null) {
+            try {
+              encrypted.close()
+            } catch {
+              case _: Throwable =>
+            }
+          }
+          FallbackCodec
+        } else {
+          val wrapped = sm.wrapStream(ShuffleBlockId(shuffleId, mapId, 0), sentinel)
+          if (wrapped eq sentinel) {
+            DirectUncompressed
+          } else {
+            try {
+              if (wrapped != null &&
+                  sparkConf.get(config.SHUFFLE_COMPRESS) &&
+                  isSparkLz4Codec(wrapped)) {
+                val blockSize = sparkConf.get(config.IO_COMPRESSION_LZ4_BLOCKSIZE)
+                if (blockSize >= 64L && blockSize <= (1L << 25)) {
+                  DirectLz4(blockSize.toInt)
+                } else {
+                  FallbackCodec
+                }
+              } else if (wrapped != null &&
+                  DirectKudoOutputStreams.isZstdDirectSupported &&
+                  sparkConf.get(config.SHUFFLE_COMPRESS) &&
+                  isSparkZstdCodec(wrapped)) {
+                DirectZstd(sparkConf.get(config.IO_COMPRESSION_ZSTD_LEVEL))
+              } else {
+                FallbackCodec
+              }
+            } finally {
+              if (wrapped != null && (wrapped ne sentinel)) {
+                try {
+                  wrapped.close()
+                } catch {
+                  case _: Throwable =>
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      case _: Throwable => FallbackCodec
+    }
+  }
+  private[rapids] def directCodecModeName: String = directCodecMode match {
+    case DirectUncompressed => "DirectUncompressed"
+    case DirectLz4(_) => "DirectLz4"
+    case DirectZstd(_) => "DirectZstd"
+    case FallbackCodec => "FallbackCodec"
+  }
+
   private val limiterWaitTimeMetric =
     handle.metrics.get(METRIC_THREADED_WRITER_LIMITER_WAIT_TIME)
   private val serializationWaitTimeMetric =
@@ -303,6 +396,27 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       partitionLengths: Array[Long],
       mapOutputWriter: ShuffleMapOutputWriter)
 
+  // Resizing and releasing must be atomic with respect to cancellation. In particular, a
+  // compression task must not resurrect quota after done() has released it.
+  private class RecordQuota(initialSize: Long) {
+    private var size = initialSize
+    private var released = false
+
+    def resize(newSize: Long): Unit = synchronized {
+      if (!released) {
+        limiter.resizeReservation(size, newSize)
+        size = newSize
+      }
+    }
+
+    def release(): Unit = synchronized {
+      if (!released) {
+        released = true
+        limiter.release(size)
+      }
+    }
+  }
+
   /**
    * Represents a single compressed record ready to be written to disk.
    * Each record has its own independent buffer, avoiding the 2GB limit issue
@@ -313,9 +427,9 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
    * @param quotaToRelease The quota to release after writing to disk
    */
   private case class CompressedRecord(
-    buffer: OpenByteArrayOutputStream,
+    buffer: OwnedBuffer,
     compressedSize: Long,
-    quotaToRelease: AtomicLong)
+    quotaToRelease: RecordQuota)
 
   /**
    * Cooperatively writes one GPU batch without occupying a merger thread while waiting for work.
@@ -326,7 +440,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       writer: ShuffleMapOutputWriter,
       partitionRecords: ConcurrentHashMap[Int,
         ConcurrentLinkedQueue[Future[CompressedRecord]]],
-      maxPartitionIdQueued: AtomicInteger) {
+      maxPartitionIdQueued: AtomicInteger,
+      slabPool: SegmentedHostOutputStream.SlabPool) {
     val completionFuture = new CompletableFuture[Void]()
 
     private val scheduled = new AtomicBoolean(false)
@@ -341,6 +456,14 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     private case class ReadyRecord(
         queue: ConcurrentLinkedQueue[Future[CompressedRecord]]) extends WorkState
     private case object FinishedPartition extends WorkState
+
+    private def closeSlabPoolQuietly(): Unit = {
+      try {
+        slabPool.close()
+      } catch {
+        case _: Throwable =>
+      }
+    }
 
     def schedule(): Unit = {
       if (!completionFuture.isDone && scheduled.compareAndSet(false, true)) {
@@ -368,6 +491,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       synchronized {
         closeOutputStreamQuietly()
       }
+      closeSlabPoolQuietly()
     }
 
     private def runStep(): Unit = synchronized {
@@ -376,6 +500,13 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         while (keepDraining && !completionFuture.isDone) {
           currentWorkState match {
             case Complete =>
+              // Release idle slabs before registering/unprotecting the partial handle so
+              // subsequent pressure spills can immediately reclaim the underlying native slabs.
+              closeSlabPoolQuietly()
+              writer match {
+                case rapids: RapidsLocalDiskShuffleMapOutputWriter => rapids.finishWritePhase()
+                case _ =>
+              }
               completionFuture.complete(null)
               keepDraining = false
             case NotReady =>
@@ -395,10 +526,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
               currentPartitionToWrite += 1
           }
         }
-
-        if (currentPartitionToWrite >= numPartitions) {
-          completionFuture.complete(null)
-        }
       } catch {
         case ee: ExecutionException => fail(ee.getCause)
         case ie: InterruptedException =>
@@ -411,6 +538,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         scheduled.set(false)
         if (completionFuture.isDone) {
           closeOutputStreamQuietly()
+          closeSlabPoolQuietly()
         }
 
         // Recheck after clearing scheduled to avoid losing work queued during the transition.
@@ -449,20 +577,20 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
     private def writeRecord(queue: ConcurrentLinkedQueue[Future[CompressedRecord]]): Unit = {
       var record: CompressedRecord = null
-      var buffer: OpenByteArrayOutputStream = null
+      var buffer: OwnedBuffer = null
       try {
         record = queue.peek().get()
         buffer = record.buffer
         if (record.compressedSize > 0) {
-          outputStream.write(buffer.getBuf, 0, record.compressedSize.toInt)
+          outputStream match {
+            case sink: SegmentedHostOutputStream.Sink => sink.writeRecord(buffer)
+            case _ => buffer.writeTo(outputStream)
+          }
         }
         queue.poll()
       } finally {
         if (record != null) {
-          val toRelease = record.quotaToRelease.getAndSet(0)
-          if (toRelease > 0) {
-            limiter.release(toRelease)
-          }
+          record.quotaToRelease.release()
         }
         if (buffer != null) {
           buffer.close()
@@ -487,6 +615,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
 
     private def fail(t: Throwable): Unit = {
       closeOutputStreamQuietly()
+      closeSlabPoolQuietly()
       completionFuture.completeExceptionally(t)
       // Signal the limiter so any producer blocked in acquireOrBlock wakes up and
       // throws, allowing the write loop to exit and cleanupBatch to release all quotas.
@@ -496,10 +625,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         recordQueue.forEach { future =>
           if (future != null && future.isDone && !future.isCancelled) {
             try {
-              val toRelease = future.get().quotaToRelease.getAndSet(0)
-              if (toRelease > 0) {
-                limiter.release(toRelease)
-              }
+              future.get().quotaToRelease.release()
             } catch {
               case _: Exception => // quota was released in the compression catch block
             }
@@ -540,7 +666,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     partitionRecords: ConcurrentHashMap[Int,
       ConcurrentLinkedQueue[Future[CompressedRecord]]],
     maxPartitionIdQueued: AtomicInteger,
-    merger: BatchMerger) {
+    merger: BatchMerger,
+    slabPool: SegmentedHostOutputStream.SlabPool = new SegmentedHostOutputStream.SlabPool()) {
     def mergerFuture: Future[_] = merger.completionFuture
     def scheduleMerger(): Unit = merger.schedule()
     def cancelMerger(): Unit = merger.cancel()
@@ -603,14 +730,21 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     //     (currentPartition < maxPartitionIdQueued means all data for currentPartition
     //     has been queued)
     val maxPartitionIdQueued = new AtomicInteger(-1)
-    val merger = new BatchMerger(writer, partitionRecords, maxPartitionIdQueued)
+    writer match {
+      case rapids: RapidsLocalDiskShuffleMapOutputWriter =>
+        rapids.setRecordBufferMode()
+      case _ =>
+    }
+    val slabPool = new SegmentedHostOutputStream.SlabPool(slabPoolMaxSize)
+    val merger = new BatchMerger(writer, partitionRecords, maxPartitionIdQueued, slabPool)
 
     BatchState(
       batchId,
       writer,
       partitionRecords,
       maxPartitionIdQueued,
-      merger)
+      merger,
+      slabPool)
   }
 
   override def write(records: Iterator[Product2[K, V]]): Unit = {
@@ -647,14 +781,16 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
    * Data flow for each record:
    * 1. ColumnarBatch (already copied to host memory, may be split from GPU batches based on
    *    spark.rapids.shuffle.partitioning.maxCpuBatchSize) -> Main thread acquires limiter quota
-   * 2. Writer thread: serialize + compress -> OpenByteArrayOutputStream (JVM heap)
-   * 3. Writer thread: release excess quota (recordSize - compressedSize)
-   * 4. Merger step: heap buffer -> ShuffleMapOutputWriter (via SpillablePartialFileHandle)
-   *    - If MEMORY_WITH_SPILL mode: data may stay in host memory until spill/commit
-   *    - If FILE_ONLY mode or spilled: data goes to disk
-   * 5. Merger step: release remaining quota after writing to output stream
+   * 2. Writer thread: serialize + compress -> SegmentedHostOutputStream (pooled native host slabs,
+   *    falling back to heap slices under memory pressure) -> OwnedBuffer
+   * 3. Writer thread: resize limiter reservation to owned buffer capacity
+   * 4. Merger step: transfer OwnedBuffer ownership -> ShuffleMapOutputWriter
+   *    (via SpillablePartialFileHandle / OwnedRecordBuffer)
+   *    - If MEMORY_WITH_SPILL mode: native slices stay in host memory until spill/commit
+   *    - If FILE_ONLY mode or spilled: slices are gathered directly to disk via FileChannel
+   * 5. Merger step: release remaining quota after handing off the record
    * 6. (Multi-batch only) Main thread: mergePartialFiles() combines all batch outputs into
-   *    final shuffle file, reading from each SpillablePartialFileHandle sequentially
+   *    final shuffle file via zero-copy TransferSink / FileChannel transferTo
    *
    * Threading model (same for both scenarios):
    * - Main thread: Processes all records without blocking, queues compression tasks
@@ -688,9 +824,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
     var currentBatchId: Int = 0
     var previousMaxPartition: Int = -1
     var isMultiBatch: Boolean = false
+    val scratchPool = new DirectKudoOutputStreams.ScratchPool()
 
     // Create initial batch state
-    var currentBatch = createBatchState(currentBatchId, mapOutputWriter)
+    var currentBatch = closeOnExcept(scratchPool) { _ =>
+      createBatchState(currentBatchId, mapOutputWriter)
+    }
 
     try {
       var inputFetchStart = System.nanoTime()
@@ -751,93 +890,83 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
           _ => new ConcurrentLinkedQueue[Future[CompressedRecord]]())
 
         val (cb, recordSize) = incRefCountAndGetSize(value)
+        val reservedSize = math.max(1L, recordSize)
 
         // Acquire limiter and process compression task immediately
         val waitOnLimiterStart = System.nanoTime()
         closeOnExcept(cb) { _ =>
-          limiter.acquireOrBlock(recordSize)
+          limiter.acquireOrBlock(reservedSize)
         }
         waitTimeOnLimiterNs += System.nanoTime() - waitOnLimiterStart
 
         val batchForRecord = currentBatch
-        // Tracks how much quota this task still owes back to the limiter. Initialized to
-        // the full recordSize; decremented when excessQuota is released early on the success
-        // path. getAndSet(0) in the catch block atomically claims whatever remains,
-        // ensuring quota is only released after call() has freed its resources.
-        val quotaToRelease = new AtomicLong(recordSize)
-        // CAS gate shared between call() and done(). Whoever wins compareAndSet(false, true)
-        // is responsible for closing cb and releasing quota. This prevents both a cb leak
-        // (done() fires for a cancelled-before-start task and cb is never closed) and
-        // double-close (done() and call() both try to close cb in the race window).
+        val quotaToRelease = new RecordQuota(reservedSize)
         val cbOwner = new AtomicBoolean(false)
         val compressionTask = new FutureTask[CompressedRecord](new Callable[CompressedRecord] {
           override def call(): CompressedRecord = {
             if (!cbOwner.compareAndSet(false, true)) {
-              // done() already closed cb and released quota; bail out.
               throw new IOException(
                 s"Failed compression task for shuffle $shuffleId, map $mapId, " +
                   s"partition $reducePartitionId: cancelled before starting")
             }
             try {
-              withResource(cb) { _ =>
-                // Create a new buffer for this record.
-                // The buffer is closed by the merger thread after writing to disk.
-                val buffer = new OpenByteArrayOutputStream()
-
-                // Serialize + compress + encryption to memory buffer
-                val compressedOutputStream = blockManager.serializerManager.wrapStream(
-                  ShuffleBlockId(shuffleId, mapId, reducePartitionId), buffer)
-
-                val serializationStream = serializerInstance.serializeStream(
-                  compressedOutputStream)
-                withResource(serializationStream) { serializer =>
-                  serializer.writeKey(key.asInstanceOf[Any])
-                  serializer.writeValue(value.asInstanceOf[Any])
-                }
-
-                // Track total written data size (compressed size)
-                val compressedSize = buffer.getCount.toLong
-                totalCompressedSize.addAndGet(compressedSize)
-
-                // Release excess quota immediately after compression.
-                // Data is now in OpenByteArrayOutputStream (heap), only need to hold
-                // compressedSize quota until Merger writes to disk.
-                // Note: excessQuota can be 0 if compression doesn't reduce size (or expands)
-                val excessQuota = math.max(0L, recordSize - compressedSize)
-                if (excessQuota > 0) {
-                  // addAndGet returns negative if done() already claimed quota via getAndSet(0);
-                  // skip the direct release. The merger also sees negative and skips.
-                  val remaining = quotaToRelease.addAndGet(-excessQuota)
-                  if (remaining >= 0) {
-                    limiter.release(excessQuota)
+              val stream = closeOnExcept(cb)(
+                _ => new SegmentedHostOutputStream(batchForRecord.slabPool))
+              withResource(stream) { buffer =>
+                withResource(cb) { _ =>
+                  val encoded: OutputStream = directCodecMode match {
+                    case DirectUncompressed =>
+                      new DirectKudoOutputStreams.Uncompressed(buffer)
+                    case DirectLz4(blockSize) =>
+                      new DirectKudoOutputStreams.Lz4(buffer, blockSize, scratchPool)
+                    case DirectZstd(level) =>
+                      new DirectKudoOutputStreams.Zstd(buffer, level, scratchPool)
+                    case FallbackCodec =>
+                      blockManager.serializerManager.wrapStream(
+                        ShuffleBlockId(shuffleId, mapId, reducePartitionId),
+                        buffer.nonClosingView())
+                  }
+                  withResource(encoded) { enc =>
+                    withResource(serializerInstance.serializeStream(enc)) { serializer =>
+                      serializer.writeKey(key.asInstanceOf[Any])
+                      serializer.writeValue(value.asInstanceOf[Any])
+                    }
                   }
                 }
-
-                // Return CompressedRecord carrying quotaToRelease so writeRecord can use
-                // getAndSet(0) to release the remainder — or skip if done() claimed it.
-                CompressedRecord(buffer, compressedSize, quotaToRelease)
+                closeOnExcept(buffer.takeBuffer()) { owned =>
+                  val compressedSize = owned.getCount
+                  totalCompressedSize.addAndGet(compressedSize)
+                  quotaToRelease.resize(owned.getCapacity)
+                  CompressedRecord(owned, compressedSize, quotaToRelease)
+                }
               }
             } catch {
               case e: InterruptedException =>
                 Thread.currentThread().interrupt()
-                val toRelease = quotaToRelease.getAndSet(0)
-                if (toRelease > 0) {
-                  limiter.release(toRelease)
-                }
+                quotaToRelease.release()
                 throw new IOException(
                   s"Failed compression task for shuffle $shuffleId, map $mapId, " +
                     s"partition $reducePartitionId", e)
               case e: Exception =>
-                val toRelease = quotaToRelease.getAndSet(0)
-                if (toRelease > 0) {
-                  limiter.release(toRelease)
-                }
+                quotaToRelease.release()
                 throw new IOException(
                   s"Failed compression task for shuffle $shuffleId, map $mapId, " +
                     s"partition $reducePartitionId", e)
+              case t: Throwable =>
+                quotaToRelease.release()
+                throw t
             }
           }
         }) {
+          override protected def set(record: CompressedRecord): Unit = {
+            try {
+              super.set(record)
+            } finally {
+              // FutureTask discards the result if cancellation wins the race with publication.
+              if (isCancelled) record.buffer.close()
+            }
+          }
+
           override def done(): Unit = {
             try {
               // If call() never ran, win the CAS to close cb (prevents the ref-count leak
@@ -848,19 +977,23 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             } finally {
               // Release quota when cancelled, or when the merger has already failed (so
               // writeRecord will never be called for this future's CompressedRecord).
-              // getAndSet(0) is idempotent: fail() may have already claimed it; returns 0.
+              // release() is idempotent even if fail() has already claimed the reservation.
               if (isCancelled ||
                   batchForRecord.merger.completionFuture.isCompletedExceptionally) {
-                val toRelease = quotaToRelease.getAndSet(0)
-                if (toRelease > 0) {
-                  limiter.release(toRelease)
-                }
+                quotaToRelease.release()
               }
               batchForRecord.scheduleMerger()
             }
           }
         }
-        val future = RapidsShuffleInternalManagerBase.queueWriteTask(compressionTask)
+        val future = try {
+          RapidsShuffleInternalManagerBase.queueWriteTask(compressionTask)
+        } catch {
+          case t: Throwable =>
+            // Release cb and quota via done() if queueing fails before enqueueing in recordQueue.
+            compressionTask.cancel(false)
+            throw t
+        }
 
         currentBatch.maxPartitionIdQueued.synchronized {
           recordQueue.add(future)
@@ -894,6 +1027,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
           totalSerializationWaitTimeNs += System.nanoTime() - waitStart
         } catch {
           case ee: ExecutionException => throw ee.getCause
+        } finally {
+          batch.slabPool.close()
         }
 
         // CRITICAL: Preserve handle before any commit
@@ -935,11 +1070,12 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
             if (future.isDone && !future.isCancelled) {
               try {
                 val record = future.get()
-                val toRelease = record.quotaToRelease.getAndSet(0)
-                if (toRelease > 0) {
-                  limiter.release(toRelease)
+                record.quotaToRelease.release()
+                try {
+                  record.buffer.close()
+                } catch {
+                  case _: Exception =>
                 }
-                try { record.buffer.close() } catch { case _: Exception => }
               } catch {
                 case _: Exception => // future.get() threw (e.g. failed compression task)
               }
@@ -957,6 +1093,8 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       if (currentBatch != null && !batchStates.contains(currentBatch)) {
         cleanupBatch(currentBatch)
       }
+
+      scratchPool.close()
     }
 
     // Track whether handles have been transferred to catalog or merged
@@ -1059,36 +1197,46 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       finalWriter: ShuffleMapOutputWriter): Array[Long] = {
 
     try {
-      // For each partition, copy data from all partial files in order
-      // Note: Each partial file is read sequentially from beginning to end,
-      // so no need to reset read position between partitions
+      val partialOffsets = new Array[Long](partialFiles.size)
+      var fallbackTemp: Array[Byte] = null
       (0 until numPartitions).foreach { partitionId =>
         val partWriter = finalWriter.getPartitionWriter(partitionId)
 
         withResource(partWriter.openStream()) { os =>
-          partialFiles.foreach { partialFile =>
+          var pfIdx = 0
+          while (pfIdx < partialFiles.size) {
+            val partialFile = partialFiles(pfIdx)
             val partitionLength = partialFile.partitionLengths(partitionId)
             if (partitionLength > 0) {
               val handle = partialFile.handle
-
-              // Read partition data sequentially
-              // No reset needed - handle maintains read position automatically
-              val temp = new Array[Byte](fileBufferSize)
-              var remaining = partitionLength
-              while (remaining > 0) {
-                val bytesToRead = math.min(remaining, temp.length).toInt
-                val bytesRead = handle.read(temp, 0, bytesToRead)
-                if (bytesRead > 0) {
-                  os.write(temp, 0, bytesRead)
-                  remaining -= bytesRead
-                } else {
-                  throw new IOException(
-                    s"EOF reading partition $partitionId " +
-                      s"from partial file ${partialFiles.indexOf(partialFile)}, " +
-                      s"expected $partitionLength bytes, got ${partitionLength - remaining}")
-                }
+              val offset = partialOffsets(pfIdx)
+              os match {
+                case transferSink: SegmentedHostOutputStream.TransferSink =>
+                  transferSink.transferFrom(handle, offset, partitionLength)
+                case _ =>
+                  if (fallbackTemp == null) {
+                    fallbackTemp = new Array[Byte](fileBufferSize)
+                  }
+                  var remaining = partitionLength
+                  var pos = offset
+                  while (remaining > 0) {
+                    val bytesToRead = math.min(remaining, fallbackTemp.length).toInt
+                    val bytesRead = handle.readAt(pos, fallbackTemp, 0, bytesToRead)
+                    if (bytesRead > 0) {
+                      os.write(fallbackTemp, 0, bytesRead)
+                      pos += bytesRead
+                      remaining -= bytesRead
+                    } else {
+                      throw new IOException(
+                        s"EOF reading partition $partitionId " +
+                          s"from partial file $pfIdx, " +
+                          s"expected $partitionLength bytes, got ${partitionLength - remaining}")
+                    }
+                  }
               }
+              partialOffsets(pfIdx) = offset + partitionLength
             }
+            pfIdx += 1
           }
         }
       }
@@ -1116,8 +1264,6 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
   (SpillablePartialFileHandle, Array[Long]) = {
     writer match {
       case rapidsWriter: RapidsLocalDiskShuffleMapOutputWriter =>
-        // finishWritePhase() will enable spill
-        rapidsWriter.finishWritePhase()
         val handle = rapidsWriter.getPartialFileHandle().getOrElse {
           throw new IllegalStateException("RAPIDS writer should have a handle")
         }
@@ -1163,6 +1309,15 @@ class BytesInFlightLimiter(maxBytesInFlight: Long) {
 
   def signalFailure(t: Throwable): Unit = synchronized {
     failureCause = t
+    notifyAll()
+  }
+
+  // A running producer may discover that compression expanded its record. Waiting here
+  // could deadlock against quota held by that same unpublished record. Charge the expansion
+  // immediately; subsequent producers wait until completed records drain again.
+  private[rapids] def resizeReservation(oldSize: Long, newSize: Long): Unit = synchronized {
+    require(oldSize >= 0 && newSize >= 0)
+    inFlight += newSize - oldSize
     notifyAll()
   }
 

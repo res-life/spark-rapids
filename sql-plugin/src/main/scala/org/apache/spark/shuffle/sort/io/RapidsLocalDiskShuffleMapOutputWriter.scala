@@ -21,7 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.WritableByteChannel
 import java.util.Optional
 
-import com.nvidia.spark.rapids.{HostAlloc, RapidsConf}
+import com.nvidia.spark.rapids.{HostAlloc, RapidsConf, SegmentedHostOutputStream}
 import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
 
 import org.apache.spark.SparkConf
@@ -62,10 +62,15 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   private val syncWrites = sparkConf.get("spark.shuffle.sync", "false").toBoolean
 
   // RAPIDS optimization: use SpillablePartialFileHandle for unified storage
-  private var partialFileHandle: Option[SpillablePartialFileHandle] = None
+  @volatile private var partialFileHandle: Option[SpillablePartialFileHandle] = None
   private var storageInitAttempted: Boolean = false
   private var forceFileOnly: Boolean = false
   private var taskMetrics: GpuTaskMetrics = GpuTaskMetrics.getRegisteredOrNull
+  private var retainRecords: Boolean = false
+  @volatile private var aborted: Boolean = false
+  // Guarded by this writer's monitor so abort() waits for an in-flight commit without holding
+  // the writer monitor across handle/blockResolver calls.
+  private var committing: Boolean = false
 
   // Track completed partition count for predictive buffer sizing
   private var completedPartitionCount: Int = 0
@@ -119,7 +124,10 @@ class RapidsLocalDiskShuffleMapOutputWriter(
    *
    * This method must be called before any partition writer is requested.
    */
-  def setForceFileOnlyMode(): Unit = {
+  def setForceFileOnlyMode(): Unit = synchronized {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
     if (storageInitAttempted) {
       throw new IllegalStateException(
         "Cannot set force file-only mode after storage has been initialized. " +
@@ -129,8 +137,23 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     forceFileOnly = true
   }
 
+  /** Take ownership of serialized host segments for in-memory partial output. */
+  def setRecordBufferMode(): Unit = synchronized {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
+    if (storageInitAttempted) {
+      throw new IllegalStateException("Cannot change record storage after initialization")
+    }
+    // Final merge and explicit file-only output still use the existing file path.
+    retainRecords = true
+  }
+
   // Try to initialize storage on first partition write
-  private def ensureStorageInitialized(): Unit = {
+  private def ensureStorageInitialized(): Unit = synchronized {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
     if (!storageInitAttempted) {
       storageInitAttempted = true
       outputTempFile = Utils.tempFileWith(outputFile)
@@ -146,7 +169,6 @@ class RapidsLocalDiskShuffleMapOutputWriter(
           outputTempFile, syncWrites)
         partialFileHandle = Some(handle)
       } else if (HostAlloc.isUsageBelowThreshold(memoryThreshold)) {
-        // Memory sufficient: use MEMORY_WITH_SPILL mode with predictive sizing
         try {
           val handle = SpillablePartialFileHandle.createMemoryWithSpill(
             initialCapacity = initialBufferSize,
@@ -156,11 +178,11 @@ class RapidsLocalDiskShuffleMapOutputWriter(
             priority = Long.MinValue,
             syncWrites = syncWrites,
             capacityHintProvider = Some(capacityHintProvider),
-            taskMetrics = metrics)
+            taskMetrics = metrics,
+            retainRecords = retainRecords)
           partialFileHandle = Some(handle)
           logDebug(s"Using memory-with-spill mode for shuffle $shuffleId map $mapId " +
-            s"with predictive sizing (initial=${initialBufferSize / 1024 / 1024}MB, " +
-            s"max=${maxBufferSize / 1024 / 1024}MB, numPartitions=$numPartitions)")
+            s"(retainRecords=$retainRecords)")
         } catch {
           case e: Exception =>
             logWarning(s"Failed to create memory buffer, " +
@@ -194,43 +216,96 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   }
 
   override def commitAllPartitions(checksums: Array[Long]): MapOutputCommitMessage = {
-    // Finish write phase to enable spilling and finalize data
-    partialFileHandle.foreach { handle =>
-      handle.finishWrite()
+    val (handleOpt, tempFile) = synchronized {
+      if (aborted) {
+        throw new IllegalStateException("Map output writer has been aborted")
+      }
+      committing = true
+      (partialFileHandle, outputTempFile)
+    }
 
-      // If memory-based and not spilled yet, force spill to create file
-      // writeMetadataFileAndCommit requires a valid file
-      if (handle.isMemoryBased && !handle.isSpilled) {
-        handle.spillForCommit()
+    try {
+      // Finish write phase to enable spilling and finalize data
+      handleOpt.foreach { handle =>
+        handle.finishWrite()
+
+        // If memory-based and not spilled yet, force spill to create file
+        // writeMetadataFileAndCommit requires a valid file
+        if (handle.isMemoryBased && !handle.isSpilled) {
+          handle.spillForCommit()
+        }
+      }
+
+      val resolvedTmp = if (tempFile != null && tempFile.isFile) {
+        tempFile
+      } else {
+        null
+      }
+      if (resolvedTmp == null && partitionLengths.exists(_ > 0L)) {
+        throw new IllegalStateException(
+          s"Cannot commit non-empty shuffle output for mapId $mapId without temporary data file")
+      }
+
+      logDebug(s"Writing shuffle index file for mapId $mapId with length " +
+        s"${partitionLengths.length}")
+      blockResolver.writeMetadataFileAndCommit(
+        shuffleId, mapId, partitionLengths, checksums, resolvedTmp)
+
+      // Close the partial file handle to release any remaining resources
+      // (e.g., host buffer if spill() was not called due to empty partitions)
+      handleOpt.foreach(_.close())
+      synchronized {
+        partialFileHandle = None
+        outputTempFile = null
+      }
+
+      MapOutputCommitMessage.of(partitionLengths)
+    } finally {
+      synchronized {
+        committing = false
+        notifyAll()
       }
     }
-
-    val resolvedTmp = if (outputTempFile != null && outputTempFile.isFile) {
-      outputTempFile
-    } else {
-      null
-    }
-
-    logDebug(s"Writing shuffle index file for mapId $mapId with length " +
-      s"${partitionLengths.length}")
-    blockResolver.writeMetadataFileAndCommit(
-      shuffleId, mapId, partitionLengths, checksums, resolvedTmp)
-
-    // Close the partial file handle to release any remaining resources
-    // (e.g., host buffer if spill() was not called due to empty partitions)
-    partialFileHandle.foreach(_.close())
-    partialFileHandle = None
-
-    MapOutputCommitMessage.of(partitionLengths)
   }
 
   override def abort(error: Throwable): Unit = {
-    taskMetrics = null
-    partialFileHandle.foreach(_.close())
-    partialFileHandle = None
-    if (outputTempFile != null && outputTempFile.exists() && !outputTempFile.delete()) {
-      logWarning(s"Failed to delete temporary shuffle file at " +
-        s"${outputTempFile.getAbsolutePath}")
+    var interrupted = false
+    val (handleToClose, tempFileToDelete) = synchronized {
+      aborted = true
+      taskMetrics = null
+      while (committing) {
+        try {
+          wait()
+        } catch {
+          case _: InterruptedException =>
+            interrupted = true
+        }
+      }
+      val handle = partialFileHandle
+      val tempFile = outputTempFile
+      partialFileHandle = None
+      outputTempFile = null
+      (handle, tempFile)
+    }
+    try {
+      handleToClose.foreach(_.close())
+      if (tempFileToDelete != null && tempFileToDelete.exists() && !tempFileToDelete.delete()) {
+        logWarning(s"Failed to delete temporary shuffle file at " +
+          s"${tempFileToDelete.getAbsolutePath}")
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt()
+      }
+    }
+  }
+
+  private def currentPartialFileHandle(): SpillablePartialFileHandle = {
+    if (aborted) {
+      throw new IllegalStateException("Map output writer has been aborted")
+    }
+    partialFileHandle.getOrElse {
+      throw new IllegalStateException("Map output writer storage is not available")
     }
   }
 
@@ -282,21 +357,39 @@ class RapidsLocalDiskShuffleMapOutputWriter(
   }
 
   // Unified stream writer using SpillablePartialFileHandle
-  private class PartitionWriterStream(partitionId: Int) extends OutputStream {
+  private class PartitionWriterStream(partitionId: Int)
+      extends OutputStream with SegmentedHostOutputStream.Sink
+      with SegmentedHostOutputStream.TransferSink {
     private var count = 0L
     private var isClosed = false
 
     def getCount(): Long = count
 
+    override def writeRecord(record: SegmentedHostOutputStream.OwnedBuffer): Unit = {
+      verifyNotClosed()
+      val length = record.getCount
+      currentPartialFileHandle().writeRecord(record)
+      count += length
+    }
+
+    override def transferFrom(
+        handle: SpillablePartialFileHandle,
+        offset: Long,
+        length: Long): Unit = {
+      verifyNotClosed()
+      currentPartialFileHandle().writeFrom(handle, offset, length)
+      count += length
+    }
+
     override def write(b: Int): Unit = {
       verifyNotClosed()
-      partialFileHandle.foreach(_.write(b))
+      currentPartialFileHandle().write(b)
       count += 1
     }
 
     override def write(buf: Array[Byte], pos: Int, length: Int): Unit = {
       verifyNotClosed()
-      partialFileHandle.foreach(_.write(buf, pos, length))
+      currentPartialFileHandle().write(buf, pos, length)
       count += length
     }
 
@@ -335,7 +428,7 @@ class RapidsLocalDiskShuffleMapOutputWriter(
         val remaining = src.remaining()
         val temp = new Array[Byte](remaining)
         src.get(temp)
-        partialFileHandle.foreach(_.write(temp, 0, remaining))
+        currentPartialFileHandle().write(temp, 0, remaining)
         count += remaining
         remaining
       }
