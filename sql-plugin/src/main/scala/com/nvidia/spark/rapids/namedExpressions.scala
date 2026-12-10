@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2023, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -48,6 +48,16 @@ case class GpuAlias(child: Expression, name: String)(
         case named: NamedExpression => named.metadata
         case _ => Metadata.empty
       }
+    }
+  }
+
+  override def withNewChildInternal(newChild: Expression): GpuAlias = {
+    if (newChild eq child) {
+      this
+    } else {
+      val res = GpuAlias(newChild, name)(exprId, qualifier, explicitMetadata)
+      res.copyTagsFrom(this)
+      res
     }
   }
 

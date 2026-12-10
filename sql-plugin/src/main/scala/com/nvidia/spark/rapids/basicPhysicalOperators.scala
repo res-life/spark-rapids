@@ -109,7 +109,7 @@ object GpuProjectExec {
   }
 
   @tailrec
-  private def extractSingleBoundIndex(expr: Expression): Option[Int] = expr match {
+  private[rapids] def extractSingleBoundIndex(expr: Expression): Option[Int] = expr match {
     case ga: GpuAlias => extractSingleBoundIndex(ga.child)
     case br: GpuBoundReference => Some(br.ordinal)
     case _ => None
@@ -216,6 +216,7 @@ object GpuProjectExec {
    * @param boundExprs the expressions to run
    * @return the resulting batch
    */
+
   def projectAndCloseWithRetrySingleBatch(sb: SpillableColumnarBatch,
       boundExprs: Seq[Expression]): ColumnarBatch = {
     withResource(sb) { _ =>
@@ -916,35 +917,49 @@ case class GpuProjectExec(
     // (spark_partition_id / monotonically_increasing_id / rand) are reseeded
     // per parent partition so their values stay stable across coalesce/union
     // (SPARK-14393, #14156).
-    rdd.mapPartitionsWithIndex { (partIndex, iter) =>
-      GpuNondeterministic.initializeAll(boundProjectList.exprTiers.flatten, partIndex)
-      val maybeSplitIter = if (localEnablePreSplit) {
-        new PreProjectSplitIterator(iter, boundProjectList, opTime, numPreSplit)
-      } else {
-        iter
-      }
-      // The streaming entry owns `sb` and may emit multiple pieces per input
-      // only when this project is allowed to change batch boundaries.
-      // Wrap next() so lazy projection work is counted in the project metric.
-      maybeSplitIter.flatMap { split =>
-        val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-          val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-          boundProjectList.projectAndCloseStreamingWithSplitRetry(
-            sb, allowMultipleOutputBatches = localEnablePreSplit)
+    GpuProjectRddHelper.executeProjectRdd(
+      rdd, boundProjectList, localEnablePreSplit, numOutputRows, numOutputBatches, opTime,
+      numPreSplit)
+  }
+}
+
+private[rapids] object GpuProjectRddHelper {
+  def executeProjectRdd(
+      rdd: RDD[ColumnarBatch],
+      boundProjectList: GpuTieredProject,
+      localEnablePreSplit: Boolean,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric,
+      numPreSplit: GpuMetric): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, partIndex: Int, iter: Iterator[ColumnarBatch]) => {
+        GpuNondeterministic.initializeAll(boundProjectList.exprTiers.flatten, partIndex)
+        val maybeSplitIter = if (localEnablePreSplit) {
+          new PreProjectSplitIterator(iter, boundProjectList, opTime, numPreSplit)
+        } else {
+          iter
         }
-        new Iterator[ColumnarBatch] {
-          override def hasNext: Boolean = pieces.hasNext
-          override def next(): ColumnarBatch = {
-            val ret = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-              pieces.next()
+        maybeSplitIter.flatMap { split =>
+          val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
+            val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+            boundProjectList.projectAndCloseStreamingWithSplitRetry(
+              sb, allowMultipleOutputBatches = localEnablePreSplit)
+          }
+          new Iterator[ColumnarBatch] {
+            override def hasNext: Boolean = pieces.hasNext
+            override def next(): ColumnarBatch = {
+              val ret = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
+                pieces.next()
+              }
+              numOutputBatches += 1
+              numOutputRows += ret.numRows()
+              ret
             }
-            numOutputBatches += 1
-            numOutputRows += ret.numRows()
-            ret
           }
         }
-      }
-    }
+      })
   }
 }
 
@@ -1106,6 +1121,24 @@ case class GpuProjectExec(
    * output batches per input. Operators with one-output-per-input state must
    * preserve the single-batch path.
    */
+  def isPureIdentity(inputColCount: Int): Boolean = {
+    exprTiers.length == 1 && {
+      val tier = exprTiers.head
+      if (tier.length != inputColCount) {
+        false
+      } else {
+        var idx = 0
+        var allMatch = true
+        val it = tier.iterator
+        while (allMatch && it.hasNext) {
+          allMatch = GpuProjectExec.extractSingleBoundIndex(it.next()).contains(idx)
+          idx += 1
+        }
+        allMatch
+      }
+    }
+  }
+
   def projectAndCloseStreamingWithSplitRetry(sb: SpillableColumnarBatch): Iterator[ColumnarBatch] =
     projectAndCloseStreamingWithSplitRetry(sb, allowMultipleOutputBatches = true)
 
@@ -1309,11 +1342,47 @@ object GpuFilter {
   }
 
 
+  private val tlFilterStreakMap =
+    ThreadLocal.withInitial[java.util.WeakHashMap[GpuTieredProject, Array[Int]]](
+      () => new java.util.WeakHashMap[GpuTieredProject, Array[Int]]())
+
+  private def getStreak(bc: GpuTieredProject): Array[Int] = {
+    val map = tlFilterStreakMap.get()
+    var st = map.get(bc)
+    if (st == null) {
+      st = Array(0)
+      map.put(bc, st)
+    }
+    st
+  }
+
   def apply(
       batch: ColumnarBatch,
       boundCondition: GpuTieredProject): ColumnarBatch = {
-    val checkedFilterMask = computeCheckedFilterMask(boundCondition, batch)
-    doFilter(checkedFilterMask, batch)
+    val streak = getStreak(boundCondition)
+    if (streak(0) >= 2 && batch.numCols() > 0) {
+      withResource(boundCondition.project(batch)) { filterBatch =>
+        val filterMask = filterBatch.column(0).asInstanceOf[GpuColumnVector]
+        val colTypes = GpuColumnVector.extractTypes(batch)
+        withResource(GpuColumnVector.from(batch)) { tbl =>
+          withResource(tbl.filter(filterMask.getBase)) { filteredData =>
+            val out = GpuColumnVector.from(filteredData, colTypes)
+            if (out.numRows() == batch.numRows()) {
+              streak(0) = 0
+            }
+            out
+          }
+        }
+      }
+    } else {
+      val checkedFilterMask = computeCheckedFilterMask(boundCondition, batch)
+      if (checkedFilterMask.isDefined) {
+        streak(0) += 1
+      } else {
+        streak(0) = 0
+      }
+      doFilter(checkedFilterMask, batch)
+    }
   }
 }
 
@@ -1387,13 +1456,27 @@ case class GpuFilterExec(
     // expressions inside the filter condition (e.g. rand(seed)) are reseeded
     // per parent partition so their values stay stable across coalesce/union
     // (SPARK-14393, #14156).
-    rdd.mapPartitionsWithIndex { (partIndex, iter) =>
-      GpuNondeterministic.initializeAll(boundCondition.exprTiers.flatten, partIndex)
-      iter.flatMap { batch =>
-        GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,
-          numOutputBatches, opTime)
-      }
-    }
+    GpuFilterRddHelper.executeFilterRdd(
+      rdd, boundCondition, numOutputRows, numOutputBatches, opTime)
+  }
+}
+
+private[rapids] object GpuFilterRddHelper {
+  def executeFilterRdd(
+      rdd: RDD[ColumnarBatch],
+      boundCondition: GpuTieredProject,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, partIndex: Int, iter: Iterator[ColumnarBatch]) => {
+        GpuNondeterministic.initializeAll(boundCondition.exprTiers.flatten, partIndex)
+        iter.flatMap { batch =>
+          GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,
+            numOutputBatches, opTime)
+        }
+      })
   }
 }
 

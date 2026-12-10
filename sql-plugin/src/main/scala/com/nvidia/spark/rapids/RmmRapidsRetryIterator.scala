@@ -129,13 +129,50 @@ object RmmRapidsRetryIterator extends Logging {
    * @tparam K `fn` result type
    * @return a single item of type K
    */
+  private def runNoSplitFast[T <: AutoCloseable, K](input: T, fn: T => K): K = {
+    TaskRegistryTracker.registerThreadForRetry()
+    var done = false
+    var result: K = null.asInstanceOf[K]
+    var closedInput = false
+    try {
+      while (!done) {
+        try {
+          RmmSpark.currentThreadStartRetryBlock()
+          result = try {
+            fn(input)
+          } finally {
+            RmmSpark.currentThreadEndRetryBlock()
+          }
+          closedInput = true
+          if (input != null) {
+            input.close()
+          }
+          done = true
+        } catch {
+          case _: GpuRetryOOM | _: CpuRetryOOM =>
+            RmmSpark.blockThreadUntilReady()
+          case t: Throwable =>
+            throw t
+        }
+      }
+      result
+    } catch {
+      case t: Throwable =>
+        if (!closedInput && input != null) {
+          try {
+            input.close()
+          } catch {
+            case closeErr: Throwable => t.addSuppressed(closeErr)
+          }
+        }
+        throw t
+    }
+  }
+
   def withRetryNoSplit[T <: AutoCloseable, K](
       input: T)
       (fn: T => K): K = {
-    val attemptIter = new AutoCloseableAttemptSpliterator(
-      SingleItemAutoCloseableIteratorInternal(input), fn)
-    drainSingleWithVerification(
-      new RmmRapidsRetryAutoCloseableIterator(attemptIter))
+    runNoSplitFast(input, fn)
   }
 
   /**
@@ -186,9 +223,24 @@ object RmmRapidsRetryIterator extends Logging {
    * @return a single item of type K
    */
   def withRetryNoSplit[K](fn: => K): K = {
-    val attemptIter = new NoInputSpliterator(fn)
-    drainSingleWithVerification(
-      new RmmRapidsRetryAutoCloseableIterator(attemptIter))
+    TaskRegistryTracker.registerThreadForRetry()
+    var done = false
+    var result: K = null.asInstanceOf[K]
+    while (!done) {
+      try {
+        RmmSpark.currentThreadStartRetryBlock()
+        result = try {
+          fn
+        } finally {
+          RmmSpark.currentThreadEndRetryBlock()
+        }
+        done = true
+      } catch {
+        case _: GpuRetryOOM | _: CpuRetryOOM =>
+          RmmSpark.blockThreadUntilReady()
+      }
+    }
+    result
   }
 
   /**

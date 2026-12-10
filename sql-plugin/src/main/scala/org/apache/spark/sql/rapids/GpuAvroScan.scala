@@ -460,8 +460,9 @@ trait GpuAvroReaderBase extends Logging { self: FilePartitionReaderBase =>
         return (null, 0L)
       }
       val estOutSize = estimateOutputSize(blocks, headerSize)
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
       withResource(partFilePath.getFileSystem(conf).open(partFilePath)) { in =>
-        closeOnExcept(HostMemoryBuffer.allocate(estOutSize)) { hmb =>
+        closeOnExcept(HostAlloc.alloc(estOutSize, taskMetrics = taskMetrics)) { hmb =>
           withResource(new HostMemoryOutputStream(hmb)) { out =>
             val headerAndBlocks = BlockInfo(0, headerSize, 0, 0) +: blocks
             copyBlocksData(headerAndBlocks, in, out)
@@ -799,6 +800,7 @@ class GpuMultiFileCloudAvroPartitionReader(
             val hostBuffers = new ArrayBuffer[SingleHMBAndMeta]
             try {
               val headerSize = reader.headerSize
+              val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
               var isBlockSizeEstimated = false
               var estBlocksSize = 0L
               var totalRowsNum = 0
@@ -834,7 +836,7 @@ class GpuMultiFileCloudAvroPartitionReader(
                   estBlocksSize
                 }
                 val optHmb = if (readDataSchema.nonEmpty) {
-                  Some(HostMemoryBuffer.allocate(headerSize + estSizeToRead))
+                  Some(HostAlloc.alloc(headerSize + estSizeToRead, taskMetrics = taskMetrics))
                 } else None
                 // Allocate the buffer for the header and blocks for a batch
                 closeOnExcept(optHmb) { _ =>

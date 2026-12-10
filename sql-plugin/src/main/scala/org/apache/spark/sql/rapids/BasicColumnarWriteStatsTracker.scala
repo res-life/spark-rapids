@@ -198,10 +198,26 @@ class BasicColumnarWriteTaskStatsTracker(
  * as DriverMetricUpdates.
  */
 class BasicColumnarWriteJobStatsTracker(
-    serializableHadoopConf: SerializableConfiguration,
+    @transient rawSerializableHadoopConf: SerializableConfiguration,
     @transient val driverSideMetrics: Map[String, GpuMetric],
     taskCommitTimeMetric: GpuMetric)
   extends ColumnarWriteJobStatsTracker {
+
+  private[this] val broadcastedHadoopConf:
+      org.apache.spark.broadcast.Broadcast[SerializableConfiguration] = {
+    val scOpt = SparkContext.getActive
+    if (scOpt.isDefined && rawSerializableHadoopConf != null) {
+      GpuBroadcastHadoopConfCache.getOrCreate(scOpt.get, rawSerializableHadoopConf.value)
+    } else {
+      null
+    }
+  }
+  private[this] val fallbackHadoopConf: SerializableConfiguration =
+    if (broadcastedHadoopConf == null) rawSerializableHadoopConf else null
+
+  protected def resolvedHadoopConf: Configuration =
+    if (broadcastedHadoopConf != null) broadcastedHadoopConf.value.value
+    else fallbackHadoopConf.value
 
   def this(
       serializableHadoopConf: SerializableConfiguration,
@@ -210,7 +226,7 @@ class BasicColumnarWriteJobStatsTracker(
   }
 
   override def newTaskInstance(): ColumnarWriteTaskStatsTracker = {
-    new BasicColumnarWriteTaskStatsTracker(serializableHadoopConf.value, Some(taskCommitTimeMetric))
+    new BasicColumnarWriteTaskStatsTracker(resolvedHadoopConf, Some(taskCommitTimeMetric))
   }
 
   override def processStats(stats: Seq[WriteTaskStats], jobCommitTime: Long): Unit = {
