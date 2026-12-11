@@ -114,7 +114,7 @@ object GpuBroadcastHadoopConfCache {
           ownerScRef = new WeakReference[SparkContext](if (sc.isStopped) null else sc)
         }
         if (sc.isStopped) {
-          sc.broadcast(new SerializableConfiguration(new Configuration(hadoopConf)))
+          sc.broadcast(new SerializableConfiguration(hadoopConf))
         } else {
           var hit: Entry = null
           var i = 0
