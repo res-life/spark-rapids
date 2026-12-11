@@ -23,10 +23,12 @@ import org.apache.spark.util.CallSite
 class GpuRddUtilsSuite extends AnyFunSuite {
 
   private def withSparkContext(body: SparkContext => Unit): Unit = {
-    val conf = new SparkConf()
+    val conf = new SparkConf(false)
       .setMaster("local[1]")
       .setAppName("GpuRddUtilsSuite")
       .set("spark.ui.enabled", "false")
+      .set("spark.driver.host", "127.0.0.1")
+      .set("spark.driver.bindAddress", "127.0.0.1")
     val sc = new SparkContext(conf)
     try {
       body(sc)

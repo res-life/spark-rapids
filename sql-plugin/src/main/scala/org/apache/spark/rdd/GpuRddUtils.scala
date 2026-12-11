@@ -22,9 +22,10 @@ import org.apache.spark.util.CallSite
 
 object GpuRddUtils {
   /**
-   * Constructs a MapPartitionsRDD directly without invoking Spark's ClosureCleaner.
-   * Callers MUST pass a closure defined inside a top-level object/companion helper that
-   * does not capture any enclosing SparkPlan or non-serializable instance.
+   * Constructs a MapPartitionsRDD directly without invoking Spark's ClosureCleaner or
+   * RDDOperationScope.withScope. Callers MUST pass a closure defined inside a top-level
+   * object/companion helper that does not capture any enclosing SparkPlan or non-serializable
+   * instance.
    */
   def mapPartitionsNoClean[T: ClassTag, U: ClassTag](
       rdd: RDD[T],
@@ -49,9 +50,9 @@ object GpuRddUtils {
         body
       } else {
         val cs = sc.getCallSite()
-        sc.setLocalProperty(shortKey, cs.shortForm)
-        sc.setLocalProperty(longKey, cs.longForm)
         try {
+          sc.setLocalProperty(shortKey, cs.shortForm)
+          sc.setLocalProperty(longKey, cs.longForm)
           body
         } finally {
           sc.setLocalProperty(shortKey, prevShort)
