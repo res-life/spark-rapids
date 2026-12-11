@@ -67,6 +67,17 @@ final class NoRuleDataFromReplacementRule extends DataFromReplacementRule {
 object RapidsMeta {
   val gpuSupportedTag = TreeNodeTag[Set[String]]("rapids.gpu.supported")
 
+  // Shared read-only empty sentinel for initReasons() to avoid allocating 6 HashSets per node.
+  private[rapids] val EMPTY_REASON_SET: mutable.Set[String] = new mutable.AbstractSet[String] {
+    override def contains(elem: String): Boolean = false
+    override def iterator: Iterator[String] = Iterator.empty
+    override def +=(elem: String): this.type =
+      throw new UnsupportedOperationException("EMPTY_REASON_SET is read-only")
+    override def -=(elem: String): this.type =
+      throw new UnsupportedOperationException("EMPTY_REASON_SET is read-only")
+  }
+  private[rapids] val SOME_EMPTY_REASONS: Option[mutable.Set[String]] = Some(EMPTY_REASON_SET)
+
   def noNeedToReplaceReason(klass: Class[_]) = s"there is no need to replace $klass"
 }
 
@@ -133,7 +144,7 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
 
   protected var cannotBeReplacedReasons: Option[mutable.Set[String]] = None
   private var mustBeReplacedReasons: Option[mutable.Set[String]] = None
-  private var cannotReplaceAnyOfPlanReasons: Option[mutable.Set[String]] = None
+  protected var cannotReplaceAnyOfPlanReasons: Option[mutable.Set[String]] = None
   private var shouldBeRemovedReasons: Option[mutable.Set[String]] = None
   private var typeConversionReasons: Option[mutable.Set[String]] = None
   protected var cannotRunOnGpuBecauseOfSparkPlan: Boolean = false
@@ -184,8 +195,21 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
    * Call this to indicate that this should not be replaced with a GPU enabled version
    * @param because why it should not be replaced.
    */
+  protected def ensureMutableReasons(
+      cur: Option[mutable.Set[String]],
+      setField: Option[mutable.Set[String]] => Unit): mutable.Set[String] = {
+    val s = cur.get
+    if (s eq RapidsMeta.EMPTY_REASON_SET) {
+      val fresh = mutable.Set[String]()
+      setField(Some(fresh))
+      fresh
+    } else {
+      s
+    }
+  }
+
   final def willNotWorkOnGpu(because: String): Unit = {
-    cannotBeReplacedReasons.get.add(because)
+    ensureMutableReasons(cannotBeReplacedReasons, cannotBeReplacedReasons = _).add(because)
     // annotate the real spark plan with the reason as well so that the information is available
     // during query stage planning when AQE is on
     wrapped match {
@@ -197,7 +221,7 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
   }
 
   final def mustBeReplaced(because: String): Unit = {
-    mustBeReplacedReasons.get.add(because)
+    ensureMutableReasons(mustBeReplacedReasons, mustBeReplacedReasons = _).add(because)
   }
 
   /**
@@ -205,7 +229,8 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
    * to run on the GPU.
    */
   final def entirePlanWillNotWork(because: String): Unit = {
-    cannotReplaceAnyOfPlanReasons.get.add(because)
+    ensureMutableReasons(cannotReplaceAnyOfPlanReasons, cannotReplaceAnyOfPlanReasons = _)
+      .add(because)
     // recursively tag the plan so that AQE does not attempt
     // to run any of the child query stages on the GPU
     willNotWorkOnGpu(because)
@@ -213,13 +238,13 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
   }
 
   final def shouldBeRemoved(because: String): Unit =
-    shouldBeRemovedReasons.get.add(because)
+    ensureMutableReasons(shouldBeRemovedReasons, shouldBeRemovedReasons = _).add(because)
 
   /**
    * Call this method to record information about type conversions via DataTypeMeta.
    */
   final def addConvertedDataType(expression: Expression, typeMeta: DataTypeMeta): Unit = {
-    typeConversionReasons.get.add(
+    ensureMutableReasons(typeConversionReasons, typeConversionReasons = _).add(
       s"$expression: ${typeMeta.reasonForConversion}")
   }
 
@@ -278,17 +303,29 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
   /**
    * Returns true iff all of the expressions and their children could be replaced.
    */
-  def canExprTreeBeReplaced: Boolean = childExprs.forall(_.canExprTreeBeReplaced)
+  def canExprTreeBeReplaced: Boolean = {
+    val it = childExprs.iterator
+    while (it.hasNext) { if (!it.next().canExprTreeBeReplaced) return false }
+    true
+  }
 
   /**
    * Returns true iff all of the scans can be replaced.
    */
-  def canScansBeReplaced: Boolean = childScans.forall(_.canThisBeReplaced)
+  def canScansBeReplaced: Boolean = {
+    val it = childScans.iterator
+    while (it.hasNext) { if (!it.next().canThisBeReplaced) return false }
+    true
+  }
 
   /**
    * Returns true iff all of the partitioning can be replaced.
    */
-  def canPartsBeReplaced: Boolean = childParts.forall(_.canThisBeReplaced)
+  def canPartsBeReplaced: Boolean = {
+    val it = childParts.iterator
+    while (it.hasNext) { if (!it.next().canThisBeReplaced) return false }
+    true
+  }
 
   /**
    * Return true if the resulting node in the plan will support columnar execution
@@ -298,7 +335,11 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
   /**
    * Returns true iff all of the data writing commands can be replaced.
    */
-  def canDataWriteCmdsBeReplaced: Boolean = childDataWriteCmds.forall(_.canThisBeReplaced)
+  def canDataWriteCmdsBeReplaced: Boolean = {
+    val it = childDataWriteCmds.iterator
+    while (it.hasNext) { if (!it.next().canThisBeReplaced) return false }
+    true
+  }
 
   def confKey: String = rule.confKey
   final val operationName: String = rule.operationName
@@ -308,12 +349,20 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
   def isDisabledByDefault: Boolean = disabledMsg.isDefined
 
   def initReasons(): Unit = {
-    cannotBeReplacedReasons = Some(mutable.Set[String]())
-    mustBeReplacedReasons = Some(mutable.Set[String]())
-    shouldBeRemovedReasons = Some(mutable.Set[String]())
-    cannotReplaceAnyOfPlanReasons = Some(mutable.Set[String]())
-    typeConversionReasons = Some(mutable.Set[String]())
-    willRunViaCpuBridgeReasons = Some(mutable.Set[String]())
+    val empty = RapidsMeta.SOME_EMPTY_REASONS
+    cannotBeReplacedReasons = empty
+    mustBeReplacedReasons = empty
+    shouldBeRemovedReasons = empty
+    cannotReplaceAnyOfPlanReasons = empty
+    typeConversionReasons = empty
+    willRunViaCpuBridgeReasons = empty
+  }
+
+  private def tagList[M <: RapidsMeta[_, _, _]](seq: Seq[M]): Unit = {
+    val it = seq.iterator
+    while (it.hasNext) {
+      it.next().tagForGpu()
+    }
   }
 
   /**
@@ -322,14 +371,14 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
    * [[tagSelfForGpu]]
    */
   final def tagForGpu(): Unit = {
-    childScans.foreach(_.tagForGpu())
-    childParts.foreach(_.tagForGpu())
-    childExprs.foreach(_.tagForGpu())
+    if (childScans.nonEmpty) tagList(childScans)
+    if (childParts.nonEmpty) tagList(childParts)
+    if (childExprs.nonEmpty) tagList(childExprs)
     // Allow subclasses (e.g., SparkPlanMeta) to run expression-tree optimizations once
     runChildExprBridgeOptimization()
-    childDataWriteCmds.foreach(_.tagForGpu())
-    childRunnableCmds.foreach(_.tagForGpu())
-    childPlans.foreach(_.tagForGpu())
+    if (childDataWriteCmds.nonEmpty) tagList(childDataWriteCmds)
+    if (childRunnableCmds.nonEmpty) tagList(childRunnableCmds)
+    if (childPlans.nonEmpty) tagList(childPlans)
 
     initReasons()
 
@@ -705,9 +754,25 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     wrapped.withNewChildren(childPlans.map(_.convertIfNeeded()))
   }
 
+  def hasReasonsNotToReplaceEntirePlan: Boolean = {
+    if (cannotReplaceAnyOfPlanReasons.exists(_.nonEmpty)) return true
+    val cps = childPlans
+    var i = 0
+    val n = cps.length
+    while (i < n) {
+      if (cps(i).hasReasonsNotToReplaceEntirePlan) return true
+      i += 1
+    }
+    false
+  }
+
   def getReasonsNotToReplaceEntirePlan: Set[String] = {
-    val childReasons = childPlans.flatMap(_.getReasonsNotToReplaceEntirePlan)
-    entirePlanExcludedReasons ++ childReasons
+    if (!hasReasonsNotToReplaceEntirePlan) {
+      Set.empty
+    } else {
+      val childReasons = childPlans.flatMap(_.getReasonsNotToReplaceEntirePlan)
+      entirePlanExcludedReasons ++ childReasons
+    }
   }
 
   // For adaptive execution we have to ensure we mark everything properly
@@ -859,9 +924,15 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
    * previously stored on the spark plan to determine whether this operator can run on GPU
    */
   def checkExistingTags(): Unit = {
-    wrapped.getTagValue(RapidsMeta.gpuSupportedTag)
-      .foreach(_.diff(cannotBeReplacedReasons.get)
-      .foreach(willNotWorkOnGpu))
+    val tagOpt = wrapped.getTagValue(RapidsMeta.gpuSupportedTag)
+    if (tagOpt.isDefined) {
+      val existing = cannotBeReplacedReasons.get
+      val it = tagOpt.get.iterator
+      while (it.hasNext) {
+        val reason = it.next()
+        if (!existing.contains(reason)) willNotWorkOnGpu(reason)
+      }
+    }
   }
 
   /**
@@ -918,16 +989,33 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
    */
   def outputAttributes: Seq[Attribute] = outputTypeMetas match {
     case Some(typeMetas) =>
-      require(typeMetas.length == wrapped.output.length,
+      val out = wrapped.output
+      val len = out.length
+      require(typeMetas.length == len,
         "The length of outputTypeMetas doesn't match to the length of plan's output")
-      wrapped.output.zip(typeMetas).map {
-        case (ar, meta) if meta.typeConverted =>
+      var converted: Array[Attribute] = null
+      var i = 0
+      while (i < len) {
+        val meta = typeMetas(i)
+        val ar = out(i)
+        if (meta.typeConverted) {
+          if (converted == null) {
+            converted = new Array[Attribute](len)
+            var j = 0
+            while (j < i) {
+              converted(j) = out(j)
+              j += 1
+            }
+          }
           addConvertedDataType(ar, meta)
-          AttributeReference(ar.name, meta.dataType.get, ar.nullable, ar.metadata)(
+          converted(i) = AttributeReference(ar.name, meta.dataType.get, ar.nullable, ar.metadata)(
             ar.exprId, ar.qualifier)
-        case (ar, _) =>
-          ar
+        } else if (converted != null) {
+          converted(i) = ar
+        }
+        i += 1
       }
+      if (converted != null) converted else out
     case None if useOutputAttributesOfChild =>
       require(wrapped.children.length == 1,
         "useOutputAttributesOfChild ONLY works on UnaryPlan")
@@ -1577,12 +1665,17 @@ abstract class BaseExprMeta[INPUT <: Expression](
     if (!canMoveToCpuBridge) {
       throw new IllegalStateException("trying to move to bridge when not allowed")
     }
-    willRunViaCpuBridgeReasons.get ++= cannotBeReplacedReasons.get
-    cannotBeReplacedReasons.get.clear()
-    if (willRunViaCpuBridgeReasons.get.isEmpty) {
+    val bridgeSet = ensureMutableReasons(willRunViaCpuBridgeReasons,
+      willRunViaCpuBridgeReasons = _)
+    val cannotSet = cannotBeReplacedReasons.get
+    if (cannotSet.nonEmpty) {
+      bridgeSet ++= cannotSet
+      cannotBeReplacedReasons = RapidsMeta.SOME_EMPTY_REASONS
+    }
+    if (bridgeSet.isEmpty) {
       // We need something so it will move to the GPU and this is the only reason
       // right now
-      willRunViaCpuBridgeReasons.get.add(BRIDGE_OPTIMIZATION_REASON)
+      bridgeSet.add(BRIDGE_OPTIMIZATION_REASON)
     }
   }
 
@@ -1593,10 +1686,13 @@ abstract class BaseExprMeta[INPUT <: Expression](
       // Move non-optimization reasons back to cannotBeReplacedReasons
       val nonOptimizationReasons =
         willRunViaCpuBridgeReasons.get.filterNot(_ == BRIDGE_OPTIMIZATION_REASON)
-      cannotBeReplacedReasons.get ++= nonOptimizationReasons
+      if (nonOptimizationReasons.nonEmpty) {
+        ensureMutableReasons(cannotBeReplacedReasons,
+          cannotBeReplacedReasons = _) ++= nonOptimizationReasons
+      }
 
       // Clear bridge reasons
-      willRunViaCpuBridgeReasons.get.clear()
+      willRunViaCpuBridgeReasons = RapidsMeta.SOME_EMPTY_REASONS
 
       // Apply to children recursively
       childExprs.foreach(_.undoBridgeOptimization())
