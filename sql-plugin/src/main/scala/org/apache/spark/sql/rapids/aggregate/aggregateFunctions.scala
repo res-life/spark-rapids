@@ -672,7 +672,7 @@ case class GpuExtractChunk32(
       } else {
         Aggregation64Utils.extractInt32Chunk(dataCol.getBase, dtype, chunkIdx)
       }
-      val replacedCol = if (replaceNullsWithZero) {
+      val replacedCol = if (replaceNullsWithZero && chunkCol.getNullCount > 0) {
         withResource(chunkCol) { chunkCol =>
           val zero = dtype match {
             case DType.INT32 => Scalar.fromInt(0)
@@ -690,6 +690,15 @@ case class GpuExtractChunk32(
   }
 
   override def children: Seq[Expression] = Seq(data)
+
+  override def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): GpuExtractChunk32 = {
+    val newData = newChildren.head
+    if (newData eq data) {
+      this
+    } else {
+      copy(data = newData)
+    }
+  }
 }
 
 /**
