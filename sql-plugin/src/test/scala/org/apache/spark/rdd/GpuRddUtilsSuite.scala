@@ -15,10 +15,14 @@
  */
 package org.apache.spark.rdd
 
+import com.nvidia.spark.rapids.{GpuLocalLimitExec, GpuRangeExec, RapidsConf}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.{HashPartitioner, SparkConf, SparkContext, TaskContext}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.types.LongType
 import org.apache.spark.util.CallSite
 
 object GpuRddUtilsSuite {
@@ -39,7 +43,8 @@ object GpuRddUtilsSuite {
 
 class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
 
-  private var sc: SparkContext = _
+  private var spark: SparkSession = _
+  private def sc: SparkContext = spark.sparkContext
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -49,13 +54,15 @@ class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
       .set("spark.ui.enabled", "false")
       .set("spark.driver.host", "127.0.0.1")
       .set("spark.driver.bindAddress", "127.0.0.1")
-    sc = new SparkContext(conf)
+    spark = SparkSession.builder().config(conf)
+      .config(RapidsConf.OP_TIME_TRACKING_RDD_ENABLED.key, "false")
+      .getOrCreate()
   }
 
   override def afterAll(): Unit = {
     try {
-      if (sc != null) {
-        sc.stop()
+      if (spark != null) {
+        spark.stop()
       }
     } finally {
       super.afterAll()
@@ -64,6 +71,15 @@ class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   test("withCachedCallSite handles null SparkContext") {
     assert(GpuRddUtils.withCachedCallSite(null) { 42 } == 42)
+  }
+
+  test("GpuExec reuses the outer call site across operators and restores the caller") {
+    val id = AttributeReference("id", LongType, nullable = false)()
+    val child = GpuRangeExec(0L, 0L, 1L, 1, Seq(id), 1024L)
+    val rdd = GpuLocalLimitExec(1, child).executeColumnar()
+    assert(rdd.creationSite == rdd.dependencies.head.rdd.creationSite)
+    assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
+    assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
   }
 
   test("withCachedCallSite caches call site, reuses across nested calls, and restores on exit") {

@@ -25,7 +25,7 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, ExprId}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -416,18 +416,28 @@ trait GpuExec extends SparkPlan with Logging {
 
   /** Applies operator timing, LORE, and task-metric registration to a columnar RDD. */
   protected final def executeColumnarRDD(rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = {
-    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(sparkContext) {
-      this.dumpLoreMetaInfo()
-      // this is the core of op time new
-      val origin = wrapWithTimeTrackingRDD(rdd)
-      val wrappedForLORE = this.dumpLoreRDD(origin)
-
-      val metrics = getTaskMetrics
-      if (metrics.isDefined) {
-        new GpuTaskMetricsRegistrationRDD(wrappedForLORE, metrics.get)
-      } else {
-        wrappedForLORE
+    // Standalone plans can have no session. A writing command runs a job here, so let
+    // the writer scope its cache to RDD construction, not the job's task properties.
+    if (session == null || this.isInstanceOf[GpuDataWritingCommandExec]) {
+      buildColumnarRDD(rdd)
+    } else {
+      GpuRddUtils.withCachedCallSite(sparkContext) {
+        buildColumnarRDD(rdd)
       }
+    }
+  }
+
+  private def buildColumnarRDD(rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = {
+    this.dumpLoreMetaInfo()
+    // this is the core of op time new
+    val origin = wrapWithTimeTrackingRDD(rdd)
+    val wrappedForLORE = this.dumpLoreRDD(origin)
+
+    val metrics = getTaskMetrics
+    if (metrics.isDefined) {
+      new GpuTaskMetricsRegistrationRDD(wrappedForLORE, metrics.get)
+    } else {
+      wrappedForLORE
     }
   }
 

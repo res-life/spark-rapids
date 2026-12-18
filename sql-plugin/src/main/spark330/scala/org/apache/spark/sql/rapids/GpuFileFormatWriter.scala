@@ -33,6 +33,7 @@ import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
 import org.apache.spark.{SparkException, TaskContext, TaskOutputFileAlreadyExistException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.io.{FileCommitProtocol, SparkHadoopWriterUtils}
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -197,8 +198,7 @@ object GpuFileFormatWriter extends Logging {
     }
     val concurrentWritersEnabled = maxWriters > 0 && sortColumns.isEmpty
 
-    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(sparkSession.sparkContext) {
-    try {
+    def buildWriteRdd(): (RDD[ColumnarBatch], Option[GpuConcurrentOutputWriterSpec]) = {
       val (rdd, concurrentOutputWriterSpec) = if (orderingMatched) {
         (empty2NullPlan.executeColumnar(), None)
       } else {
@@ -240,6 +240,12 @@ object GpuFileFormatWriter extends Logging {
       } else {
         rdd
       }
+      (rddWithNonEmptyPartitions, concurrentOutputWriterSpec)
+    }
+
+    try {
+      val (rddWithNonEmptyPartitions, concurrentOutputWriterSpec) =
+        GpuRddUtils.withCachedCallSite(sparkSession.sparkContext)(buildWriteRdd())
 
       // Collect exclude metrics from the plan. The child may be wrapped in
       // non-GpuExec nodes -- AdaptiveSparkPlanExec (AQE) and the query-stage
@@ -309,7 +315,6 @@ object GpuFileFormatWriter extends Logging {
       logError(s"Aborting job ${description.uuid}.", cause)
       committer.abortJob(job)
       throw new SparkException("Job aborted.", cause)
-    }
     }
   }
 
