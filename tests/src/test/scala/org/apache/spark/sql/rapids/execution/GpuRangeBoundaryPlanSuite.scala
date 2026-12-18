@@ -16,12 +16,17 @@
 
 package org.apache.spark.sql.rapids.execution
 
+import java.util.Properties
+import java.util.concurrent.ConcurrentLinkedQueue
+
 import com.nvidia.spark.rapids.{GpuFilterExec, GpuProjectExec, RapidsConf, SparkQueryCompareTestSuite}
 
 import org.apache.spark.SparkConf
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.{col, lit, monotonically_increasing_id, rand}
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
+import org.apache.spark.util.CallSite
 
 class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
   private val conf = new SparkConf()
@@ -208,6 +213,45 @@ class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
       val rows = result.collect()
       assert(rows.length === 100)
       assert(rows.forall(_.getString(1) == "payload"))
+    }, conf)
+  }
+
+  test("range sampling jobs do not inherit a temporary RDD call site") {
+    withGpuSparkSession({ spark =>
+      val result = spark.range(0L, 100L, 1L, 2)
+        .repartitionByRange(4, col("id"))
+        .select((col("id") + 1).as("key"))
+      rangeExchange(result)
+
+      val sc = spark.sparkContext
+      val jobs = new ConcurrentLinkedQueue[Properties]()
+      val listener = new SparkListener {
+        override def onJobStart(event: SparkListenerJobStart): Unit = {
+          jobs.add(event.properties)
+        }
+      }
+      val caller = "range sampling test"
+      val prevShort = sc.getLocalProperty(CallSite.SHORT_FORM)
+      val prevLong = sc.getLocalProperty(CallSite.LONG_FORM)
+      val timeoutMs = 10000L
+      TrampolineUtil.waitForListenerEvents(sc, timeoutMs)
+      sc.addSparkListener(listener)
+      try {
+        // Supply only the short form. A leaked cache would also supply a stack trace.
+        sc.setCallSite(caller)
+        sc.setLocalProperty(CallSite.LONG_FORM, null)
+        assert(result.collect().map(_.getLong(0)).sorted.toSeq == (1L to 100L))
+        TrampolineUtil.waitForListenerEvents(sc, timeoutMs)
+        assert(jobs.size() >= 2, "Expected both sampling and collect jobs")
+        jobs.forEach { props =>
+          assert(props.getProperty(CallSite.SHORT_FORM) == caller)
+          assert(props.getProperty(CallSite.LONG_FORM) == null)
+        }
+      } finally {
+        sc.removeSparkListener(listener)
+        sc.setLocalProperty(CallSite.SHORT_FORM, prevShort)
+        sc.setLocalProperty(CallSite.LONG_FORM, prevLong)
+      }
     }, conf)
   }
 

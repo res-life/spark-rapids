@@ -33,7 +33,7 @@ import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
 import org.apache.spark.{SparkException, TaskContext, TaskOutputFileAlreadyExistException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.io.{FileCommitProtocol, SparkHadoopWriterUtils}
-import org.apache.spark.rdd.{GpuRddUtils, RDD}
+import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -245,7 +245,7 @@ object GpuFileFormatWriter extends Logging {
 
     try {
       val (rddWithNonEmptyPartitions, concurrentOutputWriterSpec) =
-        GpuRddUtils.withCachedCallSite(sparkSession.sparkContext)(buildWriteRdd())
+        GpuExec.withCachedCallSite(empty2NullPlan)(buildWriteRdd())
 
       // Collect exclude metrics from the plan. The child may be wrapped in
       // non-GpuExec nodes -- AdaptiveSparkPlanExec (AQE) and the query-stage

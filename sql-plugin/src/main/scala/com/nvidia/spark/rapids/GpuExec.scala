@@ -115,6 +115,12 @@ object GpuExec {
     case _ => null
   }
 
+  def withCachedCallSite[T](plan: SparkPlan)(body: => T): T = plan match {
+    case gpu: GpuExec if gpu.session != null && gpu.canCacheCallSite =>
+      GpuRddUtils.withCachedCallSite(gpu.session.sparkContext)(body)
+    case _ => body
+  }
+
   val TASK_METRICS_TAG = new TreeNodeTag[GpuTaskMetrics]("gpu_task_metrics")
 }
 
@@ -414,20 +420,21 @@ trait GpuExec extends SparkPlan with Logging {
   final override def doExecuteColumnar(): RDD[ColumnarBatch] =
     executeColumnarRDD(internalDoExecuteColumnar())
 
-  /** Applies operator timing, LORE, and task-metric registration to a columnar RDD. */
-  protected final def executeColumnarRDD(rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = {
-    // Standalone plans can have no session. A writing command runs a job here, so let
-    // the writer scope its cache to RDD construction, not the job's task properties.
-    if (session == null || this.isInstanceOf[GpuDataWritingCommandExec]) {
-      buildColumnarRDD(rdd)
-    } else {
-      GpuRddUtils.withCachedCallSite(sparkContext) {
-        buildColumnarRDD(rdd)
-      }
+  // Spark copies local properties into jobs. An exchange (e.g. range sampling) or write
+  // can launch one while constructing its RDD, so its ancestors must not install a cache
+  // either. Memoize the check and allow a materialized shuffle as a stage boundary.
+  @transient private lazy val canCacheCallSite: Boolean = this match {
+    case _: Exchange | _: GpuDataWritingCommandExec => false
+    case _ => children.forall {
+      case gpu: GpuExec => gpu.canCacheCallSite
+      case stage: ShuffleQueryStageExec => stage.isMaterialized
+      case _ => false
     }
   }
 
-  private def buildColumnarRDD(rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = {
+  /** Applies operator timing, LORE, and task-metric registration to a columnar RDD. */
+  protected final def executeColumnarRDD(
+      rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = GpuExec.withCachedCallSite(this) {
     this.dumpLoreMetaInfo()
     // this is the core of op time new
     val origin = wrapWithTimeTrackingRDD(rdd)
