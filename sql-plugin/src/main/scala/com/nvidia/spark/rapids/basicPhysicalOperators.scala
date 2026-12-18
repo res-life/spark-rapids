@@ -37,7 +37,7 @@ import com.nvidia.spark.rapids.shims._
 
 import org.apache.spark.{InterruptibleIterator, Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RangePartitioning, SinglePartition, UnknownPartitioning}
@@ -911,12 +911,6 @@ case class GpuProjectExec(
     val localEnablePreSplit = enablePreSplit
 
     val rdd = child.executeColumnar()
-    // Use mapPartitionsWithIndex (not mapPartitions) so that when a downstream
-    // coalesce/union wraps this RDD, our lambda fires once per parent partition
-    // with that parent's index. GpuNondeterministic expressions
-    // (spark_partition_id / monotonically_increasing_id / rand) are reseeded
-    // per parent partition so their values stay stable across coalesce/union
-    // (SPARK-14393, #14156).
     GpuProjectRddHelper.executeProjectRdd(
       rdd, boundProjectList, localEnablePreSplit, numOutputRows, numOutputBatches, opTime,
       numPreSplit)
@@ -932,9 +926,10 @@ private[rapids] object GpuProjectRddHelper {
       numOutputBatches: GpuMetric,
       opTime: GpuMetric,
       numPreSplit: GpuMetric): RDD[ColumnarBatch] = {
-    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+    GpuRddUtils.mapPartitionsNoClean(
       rdd,
-      (_: org.apache.spark.TaskContext, partIndex: Int, iter: Iterator[ColumnarBatch]) => {
+      (_: TaskContext, partIndex: Int, iter: Iterator[ColumnarBatch]) => {
+        // Reseed per parent split, not per downstream task after coalesce/union (SPARK-14393).
         GpuNondeterministic.initializeAll(boundProjectList.exprTiers.flatten, partIndex)
         val maybeSplitIter = if (localEnablePreSplit) {
           new PreProjectSplitIterator(iter, boundProjectList, opTime, numPreSplit)
@@ -942,6 +937,7 @@ private[rapids] object GpuProjectRddHelper {
           iter
         }
         maybeSplitIter.flatMap { split =>
+          // Streaming projection owns the input; count lazy work in the project metric too.
           val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
             val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
             boundProjectList.projectAndCloseStreamingWithSplitRetry(
@@ -1396,12 +1392,6 @@ case class GpuFilterExec(
     val rdd = child.executeColumnar()
     val boundCondition = GpuBindReferences.bindGpuReferencesTiered(Seq(condition), child.output,
       conf, allMetrics)
-    // Mirrors GpuProjectExec: mapPartitionsWithIndex (not flatMap) so that
-    // when a downstream coalesce/union wraps this RDD, our lambda fires once
-    // per parent partition with that parent's index. GpuNondeterministic
-    // expressions inside the filter condition (e.g. rand(seed)) are reseeded
-    // per parent partition so their values stay stable across coalesce/union
-    // (SPARK-14393, #14156).
     GpuFilterRddHelper.executeFilterRdd(
       rdd, boundCondition, numOutputRows, numOutputBatches, opTime)
   }
@@ -1414,9 +1404,10 @@ private[rapids] object GpuFilterRddHelper {
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
       opTime: GpuMetric): RDD[ColumnarBatch] = {
-    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+    GpuRddUtils.mapPartitionsNoClean(
       rdd,
-      (_: org.apache.spark.TaskContext, partIndex: Int, iter: Iterator[ColumnarBatch]) => {
+      (_: TaskContext, partIndex: Int, iter: Iterator[ColumnarBatch]) => {
+        // As in GpuProjectExec, use the parent partition index even under coalesce/union.
         GpuNondeterministic.initializeAll(boundCondition.exprTiers.flatten, partIndex)
         iter.flatMap { batch =>
           GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,

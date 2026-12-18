@@ -26,7 +26,7 @@ import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
 import org.apache.spark.TaskContext
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, NamedExpression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, Distribution, Partitioning, SinglePartition}
@@ -173,9 +173,9 @@ private[rapids] object GpuLimitRddHelper {
       opTime: GpuMetric,
       numOutputBatches: GpuMetric,
       numOutputRows: GpuMetric): RDD[ColumnarBatch] = {
-    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+    GpuRddUtils.mapPartitionsNoClean(
       rdd,
-      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+      (_: TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
         new GpuBaseLimitIterator(iter, limit, offset, dataTypes,
           opTime, numOutputBatches, numOutputRows)
       })
@@ -195,9 +195,9 @@ private[rapids] object GpuLimitRddHelper {
       localOffset: Int,
       needProject: Boolean,
       boundProjectExprs: Seq[GpuExpression]): RDD[ColumnarBatch] = {
-    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+    GpuRddUtils.mapPartitionsNoClean(
       rdd,
-      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+      (_: TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
         val topN = GpuTopN(localLimit, sorter, iter, opTime, sortTime, concatTime,
           inputBatches, inputRows, outputBatches, outputRows, localOffset)
         if (needProject) {
@@ -479,15 +479,10 @@ case class GpuTopN(
     val outputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val sortTime = gpuLongMetric(SORT_TIME)
     val concatTime = gpuLongMetric(CONCAT_TIME)
-    val localLimit = limit
-    val localProjectList = projectList
-    val childOutput = child.output
-
-    val localOffset = offset
     GpuLimitRddHelper.executeTopNRdd(
-      child.executeColumnar(), localLimit, sorter, opTime, sortTime, concatTime,
-      inputBatches, inputRows, outputBatches, outputRows, localOffset,
-      localProjectList != childOutput, boundProjectExprs)
+      child.executeColumnar(), limit, sorter, opTime, sortTime, concatTime,
+      inputBatches, inputRows, outputBatches, outputRows, offset,
+      projectList != child.output, boundProjectExprs)
   }
 
   protected override def doExecute(): RDD[InternalRow] =
