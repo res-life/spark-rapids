@@ -131,16 +131,6 @@ object CoalesceReadOption extends Logging {
 object GpuShuffleCoalesceUtils {
   private[rapids] final val NO_TABLES_TO_CONCAT_MSG = "no tables to be concatenated"
 
-  private[rapids] def execute(plan: GpuShuffleCoalesceExec): RDD[ColumnarBatch] = {
-    val metricsMap = plan.allMetrics
-    val targetSize = plan.targetBatchByteSize
-    val dataTypes = GpuColumnVector.extractTypes(plan.schema)
-    val readOption = CoalesceReadOption(plan.conf)
-    val rdd = plan.child.executeColumnar()
-    GpuRddUtils.mapPartitionsNoClean(rdd, (_, _, iter: Iterator[ColumnarBatch]) =>
-      getGpuShuffleCoalesceIterator(iter, targetSize, dataTypes, readOption, metricsMap))
-  }
-
   /**
    * Creates a split policy that divides a sequence of tables based on target byte size.
    * splitTargetSizeInHalfGpu uses dataSize/2 when dataSize is known and smaller than
@@ -187,6 +177,16 @@ object GpuShuffleCoalesceUtils {
           AutoCloseableTargetSize(targetByteSize, newTargetSize.minSize, secondHalfSize))
       )
     }
+  }
+
+  private[rapids] def execute(plan: GpuShuffleCoalesceExec): RDD[ColumnarBatch] = {
+    val metricsMap = plan.allMetrics
+    val targetSize = plan.targetBatchByteSize
+    val dataTypes = GpuColumnVector.extractTypes(plan.schema)
+    val readOption = CoalesceReadOption(plan.conf)
+    val rdd = plan.child.executeColumnar()
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, _, iter: Iterator[ColumnarBatch]) =>
+      getGpuShuffleCoalesceIterator(iter, targetSize, dataTypes, readOption, metricsMap))
   }
 
   /**
