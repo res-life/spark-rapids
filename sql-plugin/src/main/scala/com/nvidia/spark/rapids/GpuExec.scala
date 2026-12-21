@@ -33,7 +33,7 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.rapids.GpuTaskMetrics
+import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuInMemoryTableScanExec, GpuTaskMetrics}
 import org.apache.spark.sql.rapids.execution.{GpuCustomShuffleReaderExec}
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.SparkSession
@@ -420,11 +420,12 @@ trait GpuExec extends SparkPlan with Logging {
   final override def doExecuteColumnar(): RDD[ColumnarBatch] =
     executeColumnarRDD(internalDoExecuteColumnar())
 
-  // Spark copies local properties into jobs. An exchange (e.g. range sampling) or write
-  // can launch one while constructing its RDD, so its ancestors must not install a cache
-  // either. Memoize the check and allow a materialized shuffle as a stage boundary.
+  // Spark copies local properties into jobs. A node that can submit a job while building
+  // its RDD must prevent its ancestors from installing a temporary call site too.
   @transient private lazy val canCacheCallSite: Boolean = this match {
     case _: Exchange | _: GpuDataWritingCommandExec => false
+    // Neither the plan behind a cold cache nor parallel file listing appears in children.
+    case _: GpuInMemoryTableScanExec | _: GpuFileSourceScanExec => false
     case _ => children.forall {
       case gpu: GpuExec => gpu.canCacheCallSite
       case stage: ShuffleQueryStageExec => stage.isMaterialized
