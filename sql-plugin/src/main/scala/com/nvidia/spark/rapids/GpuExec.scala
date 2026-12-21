@@ -33,7 +33,7 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuInMemoryTableScanExec, GpuTaskMetrics}
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.{GpuCustomShuffleReaderExec}
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.SparkSession
@@ -113,12 +113,6 @@ object GpuExec {
   def outputBatching(sp: SparkPlan): CoalesceGoal = sp match {
     case gpu: GpuExec => gpu.outputBatching
     case _ => null
-  }
-
-  def withCachedCallSite[T](plan: SparkPlan)(body: => T): T = plan match {
-    case gpu: GpuExec if gpu.session != null && gpu.canCacheCallSite =>
-      GpuRddUtils.withCachedCallSite(gpu.session.sparkContext)(body)
-    case _ => body
   }
 
   val TASK_METRICS_TAG = new TreeNodeTag[GpuTaskMetrics]("gpu_task_metrics")
@@ -424,8 +418,8 @@ trait GpuExec extends SparkPlan with Logging {
   // its RDD must prevent its ancestors from installing a temporary call site too.
   @transient private lazy val canCacheCallSite: Boolean = this match {
     case _: Exchange | _: GpuDataWritingCommandExec => false
-    // Neither the plan behind a cold cache nor parallel file listing appears in children.
-    case _: GpuInMemoryTableScanExec | _: GpuFileSourceScanExec => false
+    // Only opt in known-safe leaves. Scans can materialize a cache or list files in parallel.
+    case _ if children.isEmpty => this.isInstanceOf[GpuRangeExec]
     case _ => children.forall {
       case gpu: GpuExec => gpu.canCacheCallSite
       case stage: ShuffleQueryStageExec => stage.isMaterialized
@@ -433,9 +427,14 @@ trait GpuExec extends SparkPlan with Logging {
     }
   }
 
+  protected final def withCachedCallSite[T](body: => T): T = {
+    if (session == null || !canCacheCallSite) body
+    else GpuRddUtils.withCachedCallSite(session.sparkContext)(body)
+  }
+
   /** Applies operator timing, LORE, and task-metric registration to a columnar RDD. */
   protected final def executeColumnarRDD(
-      rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = GpuExec.withCachedCallSite(this) {
+      rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = withCachedCallSite {
     this.dumpLoreMetaInfo()
     // this is the core of op time new
     val origin = wrapWithTimeTrackingRDD(rdd)

@@ -38,7 +38,6 @@ import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
 import org.apache.spark.{SparkException, TaskContext, TaskOutputFileAlreadyExistException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.io.{FileCommitProtocol, SparkHadoopWriterUtils}
-import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
@@ -232,7 +231,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
       if (projectList.nonEmpty) GpuProjectExec(projectList, plan)() else plan
     }
 
-    def buildWriteRdd(): (RDD[ColumnarBatch], Option[GpuConcurrentOutputWriterSpec]) = {
+    writeAndCommit(job, description, committer) {
       val (rdd, concurrentOutputWriterSpec) = if (orderingMatched) {
         (empty2NullPlan.executeColumnar(), None)
       } else {
@@ -266,12 +265,6 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
       } else {
         rdd
       }
-      (rddWithNonEmptyPartitions, concurrentOutputWriterSpec)
-    }
-
-    writeAndCommit(job, description, committer) {
-      val (rddWithNonEmptyPartitions, concurrentOutputWriterSpec) =
-        GpuExec.withCachedCallSite(empty2NullPlan)(buildWriteRdd())
 
       // Collect exclude metrics from the plan. The child may be wrapped in
       // non-GpuExec nodes -- AdaptiveSparkPlanExec (AQE) and the query-stage
@@ -371,9 +364,8 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
     val description = writeFilesSpec.description
 
     writeAndCommit(job, description, committer) {
-      val rdd = GpuExec.withCachedCallSite(planForWrites) {
-        planForWrites.executeColumnarWrite(writeFilesSpec)
-      }
+      // columnar write
+      val rdd = planForWrites.executeColumnarWrite(writeFilesSpec)
       val ret = new Array[WriteTaskResult](rdd.partitions.length)
       session.sparkContext.runJob(
         rdd,

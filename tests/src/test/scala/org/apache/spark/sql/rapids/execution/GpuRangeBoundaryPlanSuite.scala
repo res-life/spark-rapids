@@ -19,7 +19,8 @@ package org.apache.spark.sql.rapids.execution
 import java.util.Properties
 import java.util.concurrent.ConcurrentLinkedQueue
 
-import com.nvidia.spark.rapids.{GpuFilterExec, GpuProjectExec, RapidsConf, SparkQueryCompareTestSuite, TestUtils}
+import com.nvidia.spark.rapids.{GpuFilterExec, GpuProjectExec, RapidsConf,
+  SparkQueryCompareTestSuite, TestUtils}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
@@ -216,13 +217,22 @@ class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
     }, conf)
   }
 
+  test("GpuExec shares the outer call site across operators and restores the caller") {
+    withGpuSparkSession({ spark =>
+      val plan = spark.range(10).selectExpr("id + 1").queryExecution.executedPlan
+      val rdd = plan.collectFirst { case p: GpuProjectExec => p.executeColumnar() }.get
+      val ancestors = rdd.getNarrowAncestors
+      assert(ancestors.nonEmpty && ancestors.forall(_.creationSite == rdd.creationSite))
+      assert(spark.sparkContext.getLocalProperty(CallSite.SHORT_FORM) == null)
+      assert(spark.sparkContext.getLocalProperty(CallSite.LONG_FORM) == null)
+    }, conf)
+  }
+
   private def checkJobCallSites(result: DataFrame): Unit = {
     val sc = result.sparkSession.sparkContext
     val jobs = new ConcurrentLinkedQueue[Properties]()
     val listener = new SparkListener {
-      override def onJobStart(event: SparkListenerJobStart): Unit = {
-        jobs.add(event.properties)
-      }
+      override def onJobStart(event: SparkListenerJobStart): Unit = jobs.add(event.properties)
     }
     val caller = "RDD construction test"
     val prevShort = sc.getLocalProperty(CallSite.SHORT_FORM)
@@ -250,48 +260,42 @@ class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
 
   test("range sampling jobs do not inherit a temporary RDD call site") {
     withGpuSparkSession({ spark =>
-      val result = spark.range(0L, 100L, 1L, 2)
-        .repartitionByRange(4, col("id"))
-        .select((col("id") + 1).as("key"))
+      val result = spark.range(0L, 100L, 1L, 2).repartitionByRange(4, col("id"))
+        .selectExpr("id + 1 AS key")
       rangeExchange(result)
       checkJobCallSites(result)
     }, conf)
   }
 
-  test("cold cache sampling jobs do not inherit a temporary RDD call site") {
-    val cacheConf = conf.clone()
-      .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
-    TestUtils.clearCachedBatchSerializer()
-    try {
-      TestUtils.withGpuSparkSession(cacheConf) { spark =>
-        val cached = spark.range(0L, 100L, 1L, 2).repartitionByRange(4, col("id")).cache()
-        try {
-          val result = cached.selectExpr("id + 1 AS key")
-          checkJobCallSites(result)
-          val plan = result.queryExecution.executedPlan
-          assert(plan.exists(_.isInstanceOf[GpuInMemoryTableScanExec]))
-        } finally {
-          cached.unpersist(blocking = true)
-        }
-      }
-    } finally {
-      TestUtils.clearCachedBatchSerializer()
-    }
-  }
-
-  test("parallel file listing jobs do not inherit a temporary RDD call site") {
+  test("cold cache sampling and parallel file listing preserve the caller's job properties") {
     withTempPath { path =>
-      val fileConf = conf.clone()
+      val scanConf = conf.clone()
+        .set("spark.sql.cache.serializer", "com.nvidia.spark.ParquetCachedBatchSerializer")
         .set("spark.sql.catalogImplementation", "in-memory")
         .set("spark.sql.warehouse.dir", path.getCanonicalPath)
         .set("spark.sql.hive.filesourcePartitionFileCacheSize", "0")
         .set("spark.sql.sources.parallelPartitionDiscovery.threshold", "1")
-      TestUtils.withGpuSparkSession(fileConf) { spark =>
-        spark.range(100).selectExpr("id", "id % 4 AS part")
-          .write.partitionBy("part").format("parquet").saveAsTable("call_site_test")
-        val result = spark.table("call_site_test").selectExpr("id + 1 AS key")
-        checkJobCallSites(result)
-        assert(result.queryExecution.executedPlan.exists(_.isInstanceOf[GpuFileSourceScanExec]))
+      TestUtils.clearCachedBatchSerializer()
+      try {
+        TestUtils.withGpuSparkSession(scanConf) { spark =>
+          val cached = spark.range(0L, 100L, 1L, 2).repartitionByRange(4, col("id")).cache()
+          try {
+            val cold = cached.selectExpr("id + 1 AS key")
+            withClue("cold cache: ") { checkJobCallSites(cold) }
+            val plan = cold.queryExecution.executedPlan
+            assert(plan.exists(_.isInstanceOf[GpuInMemoryTableScanExec]))
+          } finally {
+            cached.unpersist(blocking = true)
+          }
+
+          spark.range(100).selectExpr("id", "id % 4 AS part")
+            .write.partitionBy("part").format("parquet").saveAsTable("call_site_test")
+          val files = spark.table("call_site_test").selectExpr("id + 1 AS key")
+          withClue("parallel listing: ") { checkJobCallSites(files) }
+          assert(files.queryExecution.executedPlan.exists(_.isInstanceOf[GpuFileSourceScanExec]))
+        }
+      } finally {
+        TestUtils.clearCachedBatchSerializer()
       }
     }
   }
