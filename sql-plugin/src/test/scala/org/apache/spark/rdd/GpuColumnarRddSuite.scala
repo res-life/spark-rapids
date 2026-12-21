@@ -22,23 +22,26 @@ import com.nvidia.spark.rapids.Arm.withResource
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, SortOrder}
-import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.rapids.GpuGreaterThan
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, NamedExpression, SortOrder}
+import org.apache.spark.sql.execution.{SparkPlan, SubqueryExec}
+import org.apache.spark.sql.rapids.{GpuGreaterThan, GpuScalarSubquery}
 import org.apache.spark.sql.types.LongType
 
 class GpuColumnarRddSuite extends AnyFunSuite {
-  // A SparkPlan may itself be serializable. Check the graph the serializer actually visits.
-  private class CheckPlanCapture extends ObjectOutputStream(new ByteArrayOutputStream()) {
+  // A bound scalar subquery can carry both its physical plan and its canonicalized form.
+  private class CheckPlanCapture(subquery: SubqueryExec)
+      extends ObjectOutputStream(new ByteArrayOutputStream()) {
+    private val allowed = Seq(subquery, subquery.canonicalized)
     enableReplaceObject(true)
 
     override protected def replaceObject(obj: AnyRef): AnyRef = obj match {
-      case plan: SparkPlan => fail(s"Task closure captured ${plan.nodeName}")
+      case plan: SparkPlan if !allowed.exists(_.exists(_ eq plan)) =>
+        fail(s"Task closure captured ${plan.nodeName}")
       case other => other
     }
   }
 
-  test("columnar operators build serializable RDDs without a plan or extra operation scope") {
+  test("columnar RDDs do not capture the enclosing plan or add an operation scope") {
     val spark = SparkSession.builder().master("local[1]")
       .config(RapidsConf.OP_TIME_TRACKING_RDD_ENABLED.key, "false")
       .getOrCreate()
@@ -48,9 +51,13 @@ class GpuColumnarRddSuite extends AnyFunSuite {
       val input = GpuRangeExec(0L, 0L, 1L, 1, Seq(id), 1024L)
       val order = Seq(SortOrder(id, Ascending))
       val projection = List(GpuAlias(id, "key")())
+      val subquery = SubqueryExec("scalar", input.copy(end = 1L))
+      val scalar = GpuScalarSubquery(subquery, NamedExpression.newExprId)
       val operators = Seq[GpuExec](
         GpuProjectExec(projection, input)(),
         GpuFilterExec(GpuGreaterThan(id, GpuLiteral(0L)), input)(),
+        GpuProjectExec(List(GpuAlias(scalar, "value")()), input)(),
+        GpuFilterExec(GpuGreaterThan(id, scalar), input)(),
         GpuCoalesceBatches(GpuProjectExec(Nil, input)(), RequireSingleBatch),
         GpuCoalesceBatches(input, TargetSize(1024L)),
         GpuCoalesceBatches(input, BatchedByKey(order)(order)),
@@ -67,7 +74,7 @@ class GpuColumnarRddSuite extends AnyFunSuite {
           val rdd = op.doExecuteColumnar()
           assert(rdd.isInstanceOf[MapPartitionsRDD[_, _]])
           assert(rdd.scope.isEmpty)
-          withResource(new CheckPlanCapture) { out =>
+          withResource(new CheckPlanCapture(subquery)) { out =>
             out.writeObject(rdd)
           }
         }
