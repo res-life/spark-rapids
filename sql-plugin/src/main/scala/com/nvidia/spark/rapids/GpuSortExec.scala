@@ -28,7 +28,6 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRow
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
-import org.apache.spark.TaskContext
 import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder, UnsafeProjection, UnsafeRow}
@@ -123,59 +122,48 @@ case class GpuSortExec(
   private lazy val targetSize = GpuSortExec.targetSize(conf)
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    val sorter = new GpuSorter(gpuSortOrder, output, allMetrics)
-
-    val sortTime = gpuLongMetric(SORT_TIME)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val outputBatch = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val outputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val outOfCoreSize = if (sortType == OutOfCoreSort) Some(targetSize) else None
-    val singleBatch = sortType == FullSortSingleBatch
-    GpuSortRddHelper.executeSortRdd(
-      child.executeColumnar(), writeTrackers, sorter, outOfCoreSize, singleBatch,
-      opTime, sortTime, outputBatch, outputRows)
+    GpuSortRddHelper.execute(this, writeTrackers, outOfCoreSize)
   }
 }
 
 private[rapids] object GpuSortRddHelper {
-  def executeSortRdd(
-      rdd: RDD[ColumnarBatch],
+  def execute(
+      plan: GpuSortExec,
       writeTrackers: Option[Seq[GpuWriteJobStatsTracker]],
-      sorter: GpuSorter,
-      outOfCoreSize: Option[Long],
-      singleBatch: Boolean,
-      opTime: GpuMetric,
-      sortTime: GpuMetric,
-      outputBatch: GpuMetric,
-      outputRows: GpuMetric): RDD[ColumnarBatch] = {
-    GpuRddUtils.mapPartitionsNoClean(
-      rdd,
-      (_: TaskContext, _: Int, cbIter: Iterator[ColumnarBatch]) => {
-        val taskTrackers = writeTrackers.map { tcs =>
-          tcs.map(_.newTaskInstance().asInstanceOf[GpuWriteTaskStatsTracker])
-        }
-        val finalIter = outOfCoreSize match {
-          case Some(targetSize) =>
-            val iter = GpuOutOfCoreSortIterator(cbIter, sorter,
-              targetSize, opTime, sortTime, outputBatch, outputRows)
-            onTaskCompletion(iter.close())
-            iter
-          case None =>
-            GpuSortEachBatchIterator(cbIter, sorter, singleBatch,
-              opTime, sortTime, outputBatch, outputRows)
-        }
-        if (taskTrackers.exists(_.nonEmpty)) {
-          finalIter.map { cb =>
-            taskTrackers.get.foreach { tc =>
-              tc.setSortTime(sortTime.value)
-              tc.setSortOpTime(opTime.value)
-            }
-            cb
+      outOfCoreSize: Option[Long]): RDD[ColumnarBatch] = {
+    val sorter = new GpuSorter(plan.gpuSortOrder, plan.output, plan.allMetrics)
+    val sortTime = plan.gpuLongMetric(SORT_TIME)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val outputBatch = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val outputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val singleBatch = plan.sortType == FullSortSingleBatch
+    val rdd = plan.child.executeColumnar()
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, _, cbIter: Iterator[ColumnarBatch]) => {
+      val taskTrackers = writeTrackers.getOrElse(Nil).map(
+        _.newTaskInstance().asInstanceOf[GpuWriteTaskStatsTracker])
+      val finalIter = outOfCoreSize match {
+        case Some(targetSize) =>
+          val iter = GpuOutOfCoreSortIterator(cbIter, sorter,
+            targetSize, opTime, sortTime, outputBatch, outputRows)
+          onTaskCompletion(iter.close())
+          iter
+        case None =>
+          GpuSortEachBatchIterator(cbIter, sorter, singleBatch,
+            opTime, sortTime, outputBatch, outputRows)
+      }
+      if (taskTrackers.nonEmpty) {
+        finalIter.map { cb =>
+          taskTrackers.foreach { tc =>
+            tc.setSortTime(sortTime.value)
+            tc.setSortOpTime(opTime.value)
           }
-        } else {
-          finalIter
+          cb
         }
-      })
+      } else {
+        finalIter
+      }
+    })
   }
 }
 
