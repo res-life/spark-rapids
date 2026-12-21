@@ -19,14 +19,16 @@ package org.apache.spark.sql.rapids.execution
 import java.util.Properties
 import java.util.concurrent.ConcurrentLinkedQueue
 
-import com.nvidia.spark.rapids.{GpuFilterExec, GpuProjectExec, RapidsConf,
-  SparkQueryCompareTestSuite, TestUtils}
+import com.nvidia.spark.rapids.{GpuCoalesceExec, GpuFilterExec, GpuLocalLimitExec, GpuProjectExec,
+  GpuRangeExec, RapidsConf, SparkQueryCompareTestSuite, TestUtils}
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.{col, lit, monotonically_increasing_id, rand}
 import org.apache.spark.sql.rapids.{GpuFileSourceScanExec, GpuInMemoryTableScanExec}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.CallSite
 
 class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
@@ -229,7 +231,13 @@ class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
   }
 
   private def checkJobCallSites(result: DataFrame): Unit = {
-    val sc = result.sparkSession.sparkContext
+    // Require a nested job in addition to collect.
+    checkJobCallSites(result.sparkSession.sparkContext, 2) {
+      assert(result.collect().map(_.getLong(0)).sorted.toSeq == (1L to 100L))
+    }
+  }
+
+  private def checkJobCallSites(sc: SparkContext, minJobs: Int)(run: => Unit): Unit = {
     val jobs = new ConcurrentLinkedQueue[Properties]()
     val listener = new SparkListener {
       override def onJobStart(event: SparkListenerJobStart): Unit = jobs.add(event.properties)
@@ -244,9 +252,9 @@ class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
       // Supply only the short form. A leaked cache would also supply a stack trace.
       sc.setCallSite(caller)
       sc.setLocalProperty(CallSite.LONG_FORM, null)
-      assert(result.collect().map(_.getLong(0)).sorted.toSeq == (1L to 100L))
+      run
       TrampolineUtil.waitForListenerEvents(sc, timeoutMs)
-      assert(jobs.size() >= 2, "Expected a nested job in addition to collect")
+      assert(jobs.size() >= minJobs)
       jobs.forEach { props =>
         assert(props.getProperty(CallSite.SHORT_FORM) == caller)
         assert(props.getProperty(CallSite.LONG_FORM) == null)
@@ -256,6 +264,31 @@ class GpuRangeBoundaryPlanSuite extends SparkQueryCompareTestSuite {
       sc.setLocalProperty(CallSite.SHORT_FORM, prevShort)
       sc.setLocalProperty(CallSite.LONG_FORM, prevLong)
     }
+  }
+
+  test("RDD construction preserves job properties for an unprepared child subquery") {
+    withGpuSparkSession({ spark =>
+      val df = spark.sql("SELECT id + (SELECT max(id) FROM range(7)) FROM range(0, 20, 1, 2)")
+        .coalesce(1)
+      val plan = df.queryExecution.executedPlan.collectFirst { case c: GpuCoalesceExec => c }.get
+      // Skip the outer executeQuery: the child's executeColumnar must start the subquery.
+      checkJobCallSites(spark.sparkContext, 1) { plan.doExecuteColumnar() }
+    }, conf)
+  }
+
+  test("RDD construction preserves job properties for custom GPU operators") {
+    withGpuSparkSession({ spark =>
+      val range = spark.range(4).queryExecution.executedPlan.collectFirst {
+        case r: GpuRangeExec => r
+      }.get
+      val custom = new GpuCoalesceExec(1, range) {
+        override protected def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
+          sparkContext.parallelize(Seq(1), 1).count()
+          super.internalDoExecuteColumnar()
+        }
+      }
+      checkJobCallSites(spark.sparkContext, 1) { GpuLocalLimitExec(1, custom).executeColumnar() }
+    }, conf)
   }
 
   test("range sampling jobs do not inherit a temporary RDD call site") {
