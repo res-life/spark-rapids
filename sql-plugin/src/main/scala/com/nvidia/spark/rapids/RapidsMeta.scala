@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.time.ZoneId
 
+import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 import com.nvidia.spark.rapids.GpuTypedImperativeSupportedAggregateExecMeta.{preRowToColProjection, readBufferConverter}
@@ -68,14 +69,8 @@ object RapidsMeta {
   val gpuSupportedTag = TreeNodeTag[Set[String]]("rapids.gpu.supported")
 
   // Shared read-only empty sentinel for initReasons() to avoid allocating 6 HashSets per node.
-  private[rapids] val EMPTY_REASON_SET: mutable.Set[String] = new mutable.AbstractSet[String] {
-    override def contains(elem: String): Boolean = false
-    override def iterator: Iterator[String] = Iterator.empty
-    override def +=(elem: String): this.type =
-      throw new UnsupportedOperationException("EMPTY_REASON_SET is read-only")
-    override def -=(elem: String): this.type =
-      throw new UnsupportedOperationException("EMPTY_REASON_SET is read-only")
-  }
+  private[rapids] val EMPTY_REASON_SET: mutable.Set[String] =
+    java.util.Collections.emptySet[String]().asScala
   private[rapids] val SOME_EMPTY_REASONS: Option[mutable.Set[String]] = Some(EMPTY_REASON_SET)
 
   def noNeedToReplaceReason(klass: Class[_]) = s"there is no need to replace $klass"

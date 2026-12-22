@@ -25,7 +25,6 @@ import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
 import com.github.luben.zstd.ZstdInputStream
 import com.nvidia.spark.rapids.{DirectKudoOutputStreams, HostAlloc, SegmentedHostOutputStream}
 import com.nvidia.spark.rapids.Arm.withResource
-import net.jpountz.lz4.LZ4BlockInputStream
 import org.apache.commons.io.IOUtils
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -160,8 +159,9 @@ class DirectKudoOutputStreamsSuite extends AnyFunSuite {
             }
             withResource(target.takeBuffer()) { owned =>
               val compressed = toBytes(owned)
+              val codec = new LZ4CompressionCodec(new SparkConf(false))
               val decoded = withResource(
-                  new LZ4BlockInputStream(new ByteArrayInputStream(compressed))) { in =>
+                  codec.compressedInputStream(new ByteArrayInputStream(compressed))) { in =>
                 IOUtils.toByteArray(in)
               }
               assert(decoded.sameElements(payload))
@@ -281,8 +281,9 @@ class DirectKudoOutputStreamsSuite extends AnyFunSuite {
           out.write(payload, 0, payload.length)
         }
         withResource(target.takeBuffer()) { owned =>
+          val codec = new LZ4CompressionCodec(new SparkConf(false))
           val decoded = withResource(
-              new LZ4BlockInputStream(new ByteArrayInputStream(toBytes(owned)))) { in =>
+              codec.compressedInputStream(new ByteArrayInputStream(toBytes(owned)))) { in =>
             IOUtils.toByteArray(in)
           }
           assert(decoded.sameElements(payload))
