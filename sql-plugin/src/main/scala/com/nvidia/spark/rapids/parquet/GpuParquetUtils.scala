@@ -18,8 +18,6 @@ package com.nvidia.spark.rapids.parquet
 
 import java.util.Locale
 
-import scala.collection.JavaConverters._
-
 import com.nvidia.spark.rapids.shims.parquet.GpuParquetUtilsShims
 import org.apache.parquet.hadoop.metadata.{BlockMetaData, ColumnChunkMetaData, ColumnPath}
 import org.apache.parquet.schema.MessageType
@@ -32,34 +30,107 @@ object GpuParquetUtils extends Logging {
    * The column chunks that are returned are preserved verbatim
    * (i.e.: file offsets remain unchanged).
    *
-   * @param readSchema the schema to preserve
+   * @param readSchema the clipped schema with physical column names
    * @param blocks the block metadata from the original Parquet file
-   * @param isCaseSensitive indicate if it is case sensitive
    * @return the updated block metadata with undesired column chunks removed
    */
   @scala.annotation.nowarn(
     "msg=method getPath in class ColumnChunkMetaData is deprecated"
   )
+  private val schemaPathSetCache =
+    new java.util.WeakHashMap[MessageType, java.util.HashSet[ColumnPath]]()
+
+  private def getPathSet(readSchema: MessageType): java.util.HashSet[ColumnPath] = {
+    var ps = schemaPathSetCache.synchronized { schemaPathSetCache.get(readSchema) }
+    if (ps == null) {
+      val paths = readSchema.getPaths
+      val n = paths.size()
+      ps = new java.util.HashSet[ColumnPath](n * 2 + 1)
+      var i = 0
+      while (i < n) {
+        ps.add(ColumnPath.get(paths.get(i): _*))
+        i += 1
+      }
+      schemaPathSetCache.synchronized { schemaPathSetCache.put(readSchema, ps) }
+    }
+    ps
+  }
+
   def clipBlocksToSchema(
       readSchema: MessageType,
       blocks: java.util.List[BlockMetaData],
       isCaseSensitive: Boolean): Seq[BlockMetaData] = {
-    val columnPaths = readSchema.getPaths.asScala.map(x => ColumnPath.get(x: _*))
-    val pathSet = if (isCaseSensitive) {
-      columnPaths.map(cp => cp.toDotString).toSet
+    if (isCaseSensitive) {
+      clipBlocksToSchema(readSchema, blocks)
     } else {
-      columnPaths.map(cp => cp.toDotString.toLowerCase(Locale.ROOT)).toSet
-    }
-    blocks.asScala.toSeq.map { oldBlock =>
-      //noinspection ScalaDeprecation
-      val newColumns = if (isCaseSensitive) {
-        oldBlock.getColumns.asScala.filter(c => pathSet.contains(c.getPath.toDotString))
-      } else {
-        oldBlock.getColumns.asScala.filter(c =>
-          pathSet.contains(c.getPath.toDotString.toLowerCase(Locale.ROOT)))
+      val bn = blocks.size()
+      if (bn == 0) return Seq.empty
+      val rawPaths = readSchema.getPaths
+      val pathSet = new java.util.HashSet[String](rawPaths.size() * 2)
+      var pi = 0
+      while (pi < rawPaths.size()) {
+        pathSet.add(ColumnPath.get(rawPaths.get(pi): _*).toDotString.toLowerCase(Locale.ROOT))
+        pi += 1
       }
-      newBlockMeta(oldBlock, newColumns.toSeq)
+      val out = new scala.collection.mutable.ArrayBuffer[BlockMetaData](bn)
+      var bi = 0
+      while (bi < bn) {
+        val oldBlock = blocks.get(bi)
+        val cols = oldBlock.getColumns
+        val cn = cols.size()
+        val kept = new scala.collection.mutable.ArrayBuffer[ColumnChunkMetaData](cn)
+        var ci = 0
+        while (ci < cn) {
+          val c = cols.get(ci)
+          if (pathSet.contains(c.getPath.toDotString.toLowerCase(Locale.ROOT))) kept += c
+          ci += 1
+        }
+        out += newBlockMeta(oldBlock, kept.toSeq)
+        bi += 1
+      }
+      out.toSeq
     }
+  }
+
+  def clipBlocksToSchema(
+      readSchema: MessageType,
+      blocks: java.util.List[BlockMetaData]): Seq[BlockMetaData] = {
+    val bn = blocks.size()
+    if (bn == 0) {
+      return Seq.empty
+    }
+    val pathSet = getPathSet(readSchema)
+    val out = new scala.collection.mutable.ArrayBuffer[BlockMetaData](bn)
+    var bi = 0
+    while (bi < bn) {
+      val oldBlock = blocks.get(bi)
+      val cols = oldBlock.getColumns
+      val cn = cols.size()
+      var allMatch = true
+      var ci = 0
+      while (ci < cn && allMatch) {
+        if (!pathSet.contains(cols.get(ci).getPath)) {
+          allMatch = false
+        }
+        ci += 1
+      }
+      if (allMatch) {
+        out += oldBlock
+      } else {
+        val kept = new scala.collection.mutable.ArrayBuffer[ColumnChunkMetaData](cn)
+        var k = 0
+        while (k < cn) {
+          val c = cols.get(k)
+          if (pathSet.contains(c.getPath)) {
+            kept += c
+          }
+          k += 1
+        }
+        out += newBlockMeta(oldBlock, kept.toSeq)
+      }
+      bi += 1
+    }
+    out.toSeq
   }
 
   /**

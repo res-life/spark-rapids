@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -261,9 +261,26 @@ case class GpuRunningWindowExec(
     val boundOrderSpec = GpuBindReferences.bindReferences(gpuOrderSpec, child.output,
       allMetrics)
 
-    child.executeColumnar().mapPartitions { iter =>
-      new GpuRunningWindowIterator(iter, boundWindowOps, boundPartitionSpec, boundOrderSpec,
-        output.map(_.dataType).toArray, numOutputBatches, numOutputRows, opTime)
-    }
+    GpuRunningWindowRddHelper.executeRdd(
+      child.executeColumnar(), boundWindowOps, boundPartitionSpec, boundOrderSpec,
+      output.map(_.dataType).toArray, numOutputBatches, numOutputRows, opTime)
+  }
+}
+private[window] object GpuRunningWindowRddHelper {
+  def executeRdd(
+      rdd: RDD[ColumnarBatch],
+      boundWindowOps: Seq[GpuExpression],
+      boundPartitionSpec: Seq[GpuExpression],
+      boundOrderSpec: Seq[SortOrder],
+      outTypes: Array[DataType],
+      numOutputBatches: GpuMetric,
+      numOutputRows: GpuMetric,
+      opTime: GpuMetric): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+        new GpuRunningWindowIterator(iter, boundWindowOps, boundPartitionSpec, boundOrderSpec,
+          outTypes, numOutputBatches, numOutputRows, opTime)
+      })
   }
 }

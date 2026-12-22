@@ -1332,6 +1332,10 @@ public class GpuColumnVector extends GpuColumnVectorBase {
     return new RapidsHostColumnVector(type, cudfCv.copyToHostAsync(stream));
   }
 
+  public final RapidsHostColumnVector copyToHostAsyncWithoutNullCount(Cuda.Stream stream) {
+    return new RapidsHostColumnVector(type, cudfCv.copyToHostAsync(stream));
+  }
+
   public final RapidsNullSafeHostColumnVector copyToNullSafeHost() {
     return new RapidsNullSafeHostColumnVector(copyToHost());
   }

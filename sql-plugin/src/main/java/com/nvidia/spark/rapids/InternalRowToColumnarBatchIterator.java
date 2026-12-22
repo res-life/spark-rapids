@@ -35,6 +35,7 @@ import org.apache.spark.TaskContext;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.Attribute;
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow;
+import org.apache.spark.sql.rapids.GpuTaskMetrics;
 import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
@@ -59,6 +60,7 @@ public abstract class InternalRowToColumnarBatchIterator implements Iterator<Col
   protected final GpuMetric numInputRows;
   protected final GpuMetric numOutputRows;
   protected final GpuMetric numOutputBatches;
+  private final GpuTaskMetrics taskMetrics;
 
   protected InternalRowToColumnarBatchIterator(
       Iterator<InternalRow> input,
@@ -84,6 +86,7 @@ public abstract class InternalRowToColumnarBatchIterator implements Iterator<Col
     this.numInputRows = numInputRows;
     this.numOutputRows = numOutputRows;
     this.numOutputBatches = numOutputBatches;
+    this.taskMetrics = GpuTaskMetrics.getRegisteredOrNull();
   }
 
   private int calcNumRowsEstimate(long targetBytes) {
@@ -228,7 +231,7 @@ public abstract class InternalRowToColumnarBatchIterator implements Iterator<Col
     long offsetBytes = calcOffsetLengthEstimate((int) numRowsWrapper.targetSize());
     HostMemoryBuffer hBuf = null;
     try {
-      hBuf = HostAlloc$.MODULE$.alloc((dataBytes + offsetBytes),true);
+      hBuf = HostAlloc.alloc(dataBytes + offsetBytes, true, taskMetrics);
       SpillableHostBuffer sBuf = SpillableHostBuffer$.MODULE$.apply(hBuf, hBuf.getLength(),
           SpillPriorities$.MODULE$.ACTIVE_ON_DECK_PRIORITY());
       hBuf = null;  // taken over by spillable host buffer

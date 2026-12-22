@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -280,7 +280,7 @@ class LazySpillableColumnarBatchImpl(
   private var cached: Option[ColumnarBatch] = Some(GpuColumnVector.incRefCounts(cb))
   private var spill: Option[SpillableColumnarBatch] = None
   override val numRows: Int = cb.numRows()
-  override val deviceMemorySize: Long = GpuColumnVector.getTotalDeviceMemoryUsed(cb)
+  override lazy val deviceMemorySize: Long = GpuColumnVector.getTotalDeviceMemoryUsed(cb)
   override val dataTypes: Array[DataType] = GpuColumnVector.extractTypes(cb)
   override val numCols: Int = dataTypes.length
 

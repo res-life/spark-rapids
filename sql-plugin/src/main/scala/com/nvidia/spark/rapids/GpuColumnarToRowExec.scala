@@ -259,12 +259,6 @@ class ColumnarToRowIterator(batches: Iterator[ColumnarBatch],
   @transient private var cb: ColumnarBatch = null
   private var it: java.util.Iterator[InternalRow] = null
 
-  private[this] lazy val toHost = if (nullSafe) {
-    (gpuCV: GpuColumnVector) => gpuCV.copyToNullSafeHost()
-  } else{
-    (gpuCV: GpuColumnVector) => gpuCV.copyToHost()
-  }
-
   // Don't install the callback if in a unit test
   Option(TaskContext.get()).foreach { tc =>
     onTaskCompletion(tc) {
@@ -293,8 +287,18 @@ class ColumnarToRowIterator(batches: Iterator[ColumnarBatch],
         cb = withRetryNoSplit(sDevCb) { _ =>
           withResource(sDevCb.getColumnarBatch()) { devCb =>
             NvtxIdWithMetrics(NvtxRegistry.COLUMNAR_TO_ROW_BATCH, opTime) {
-              new ColumnarBatch(GpuColumnVector.extractColumns(devCb).safeMap(toHost),
-                devCb.numRows())
+              val cols = GpuColumnVector.extractColumns(devCb)
+              val hostCols: Array[org.apache.spark.sql.vectorized.ColumnVector] =
+                if (nullSafe) {
+                  cols.safeMap(_.copyToNullSafeHost())
+                } else {
+                  val hc = cols.safeMap(_.copyToHostAsync(ai.rapids.cudf.Cuda.DEFAULT_STREAM))
+                  closeOnExcept(hc) { _ =>
+                    ai.rapids.cudf.Cuda.DEFAULT_STREAM.sync()
+                  }
+                  hc.asInstanceOf[Array[org.apache.spark.sql.vectorized.ColumnVector]]
+                }
+              new ColumnarBatch(hostCols, devCb.numRows())
             }
           }
         }

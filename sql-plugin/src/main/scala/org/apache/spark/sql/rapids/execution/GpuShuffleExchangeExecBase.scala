@@ -21,7 +21,6 @@ import scala.concurrent.Future
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.GpuMetric.{DEBUG_LEVEL, ESSENTIAL_LEVEL, MODERATE_LEVEL}
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry}
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
 import com.nvidia.spark.rapids.shims.{GpuHashPartitioning, GpuRangePartitioning, ShimUnaryExecNode, ShuffleOriginUtil, SparkShimImpl}
@@ -455,9 +454,11 @@ object GpuShuffleExchangeExecBase {
         // Force the sequence to materialize so we don't have issues with serializing too much
       }.toArray.toSeq
       val sorter = new GpuSorter(boundReferences, outputAttributes, metrics)
-      rdd.mapPartitions { cbIter =>
-        GpuSortEachBatchIterator(cbIter, sorter, false)
-      }
+      org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+        rdd,
+        (_: org.apache.spark.TaskContext, _: Int, cbIter: Iterator[ColumnarBatch]) => {
+          GpuSortEachBatchIterator(cbIter, sorter, false)
+        })
     } else {
       rdd
     }
@@ -477,8 +478,9 @@ object GpuShuffleExchangeExecBase {
         partitioner.columnarEvalAny(batch)
       }
     }
-    val rddWithPartitionIds: RDD[Product2[Int, ColumnarBatch]] = {
-      newRdd.mapPartitions { iter =>
+    val rddWithPartitionIds: RDD[Product2[Int, ColumnarBatch]] = newRdd.withScope {
+      val partitionBatches: Iterator[ColumnarBatch] => Iterator[Product2[Int, ColumnarBatch]] = {
+        (iter: Iterator[ColumnarBatch]) =>
         val getParts = getPartitioned
         new AbstractIterator[Product2[Int, ColumnarBatch]] {
           private var partitionedIter: Iterator[Array[(ColumnarBatch, Int)]] =
@@ -490,7 +492,14 @@ object GpuShuffleExchangeExecBase {
             RangeInputBatching.withRangeInput(useRangeInputBatching)(body)
           private def partNextBatch(): Unit = {
             if (partitioned != null) {
-              partitioned.map(_._1).safeClose()
+              var k = 0
+              val pn = partitioned.length
+              while (k < pn) {
+                if (partitioned(k) != null && partitioned(k)._1 != null) {
+                  partitioned(k)._1.close()
+                }
+                k += 1
+              }
               partitioned = null
               at = 0
             }
@@ -548,6 +557,8 @@ object GpuShuffleExchangeExecBase {
           }
         }
       }
+      new org.apache.spark.rdd.MapPartitionsRDD[Product2[Int, ColumnarBatch], ColumnarBatch](
+        newRdd, (_, _, iter) => partitionBatches(iter))
     }
 
     // Apply OP_TIME_NEW tracking to rddWithPartitionIds if opTimeNewMetric is provided

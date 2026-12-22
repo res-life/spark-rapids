@@ -1185,9 +1185,25 @@ case class GpuUnboundedToUnboundedAggWindowExec(
     val boundStages = GpuUnboundedToUnboundedAggWindowIterator.breakUpAggregations(
       gpuPartitionSpec, windowOps, child.output, allMetrics)
 
-    child.executeColumnar().mapPartitions { iter =>
-      GpuUnboundedToUnboundedAggWindowIterator(iter, boundStages,
-        numOutputBatches, numOutputRows, opTime, targetSizeBytes)
-    }
+    GpuUnboundedWindowRddHelper.executeRdd(
+      child.executeColumnar(), boundStages, numOutputBatches, numOutputRows,
+      opTime, targetSizeBytes)
+  }
+}
+
+private[window] object GpuUnboundedWindowRddHelper {
+  def executeRdd(
+      rdd: RDD[ColumnarBatch],
+      boundStages: GpuUnboundedToUnboundedAggStages,
+      numOutputBatches: GpuMetric,
+      numOutputRows: GpuMetric,
+      opTime: GpuMetric,
+      targetSizeBytes: Long): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+        GpuUnboundedToUnboundedAggWindowIterator(iter, boundStages,
+          numOutputBatches, numOutputRows, opTime, targetSizeBytes)
+      })
   }
 }

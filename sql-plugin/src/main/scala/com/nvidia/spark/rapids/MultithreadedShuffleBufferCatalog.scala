@@ -682,8 +682,8 @@ class MultiSegmentInputStream(
 /**
  * A FileRegion implementation that streams data from multiple partition segments.
  *
- * This class enables network transfer of shuffle data by reading from segments
- * via readAt() and writing to the target channel. Data is read in chunks (64KB)
+ * This class enables network transfer of shuffle data by transferring directly from segments
+ * via transferTo() to the target channel. Data is transferred in chunks (64KB)
  * to limit memory usage during transfer.
  *
  * Spark's MessageWithHeader only accepts ByteBuf or FileRegion. By implementing
@@ -702,9 +702,6 @@ class MultiSegmentFileRegion(
   // Buffer size for each transferTo call (64KB chunks)
   private val CHUNK_SIZE = 64 * 1024
 
-  // Reusable buffer for reading data (avoids allocation per transferTo call)
-  private val readBuffer = new Array[Byte](CHUNK_SIZE)
-
   // Track current position within the logical data stream
   private var currentSegmentIndex: Int = 0
   private var bytesTransferredInCurrentSegment: Long = 0
@@ -720,7 +717,7 @@ class MultiSegmentFileRegion(
   /**
    * Transfer data to the target channel in chunks.
    *
-   * This method reads data from segments using readAt() and writes to the channel.
+   * This method transfers data from segments using transferTo() to the channel.
    * Each call transfers up to CHUNK_SIZE bytes.
    *
    * @param target the channel to write data to
@@ -737,7 +734,7 @@ class MultiSegmentFileRegion(
       return 0 // All data transferred
     }
 
-    // Find the current segment and read data
+    // Find the current segment and transfer data
     while (currentSegmentIndex < segments.size) {
       val segment = segments(currentSegmentIndex)
       val remainingInSegment = segment.length - bytesTransferredInCurrentSegment
@@ -747,26 +744,16 @@ class MultiSegmentFileRegion(
         currentSegmentIndex += 1
         bytesTransferredInCurrentSegment = 0
       } else {
-        // Read from current segment using readAt
-        val toRead = math.min(remainingInSegment, CHUNK_SIZE).toInt
+        val toTransfer = math.min(remainingInSegment, CHUNK_SIZE)
         val handlePosition = segment.offset + bytesTransferredInCurrentSegment
-        val bytesRead = segment.handle.readAt(handlePosition, readBuffer, 0, toRead)
-
-        if (bytesRead > 0) {
-          // Write once and let Netty retry this FileRegion when the channel is not writable.
-          val writeBuffer = ByteBuffer.wrap(readBuffer, 0, bytesRead)
-          val written = target.write(writeBuffer)
-          if (written < 0) {
-            throw new IOException("Failed to write to target channel")
-          }
-
-          bytesTransferredInCurrentSegment += written
-          totalTransferred += written
-          return written
-        } else if (bytesRead < 0) {
+        val written = segment.handle.transferTo(handlePosition, toTransfer, target)
+        if (written < 0) {
           throw new IOException(
-            s"Unexpected EOF reading segment at position $handlePosition")
+            s"Unexpected EOF or write error transferring segment at position $handlePosition")
         }
+        bytesTransferredInCurrentSegment += written
+        totalTransferred += written
+        return written
       }
     }
 

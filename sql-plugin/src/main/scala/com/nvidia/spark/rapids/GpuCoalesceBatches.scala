@@ -982,30 +982,64 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
     val batches = child.executeColumnar()
     val localCodecConfigs = codecConfigs
     if (outputSchema.isEmpty) {
-      batches.mapPartitions { iter =>
-        val numRows = iter.map(_.numRows).sum
-        val combinedCb = new ColumnarBatch(Array.empty, numRows)
-        Iterator.single(combinedCb)
-      }
+      GpuCoalesceBatchesRddHelper.executeEmptySchemaRdd(batches)
     } else {
       goal match {
         case sizeGoal: CoalesceSizeGoal =>
-          batches.mapPartitions { iter =>
-            new GpuCompressionAwareCoalesceIterator(
-              iter, dataTypes, sizeGoal, decompressMemoryTarget,
-              numInputRows, numInputBatches, numOutputRows, numOutputBatches, NoopMetric,
-              concatTime, opTime, "GpuCoalesceBatches",
-              localCodecConfigs)
-          }
+          GpuCoalesceBatchesRddHelper.executeSizeGoalRdd(
+            batches, dataTypes, sizeGoal, decompressMemoryTarget,
+            numInputRows, numInputBatches, numOutputRows, numOutputBatches,
+            concatTime, opTime, localCodecConfigs)
         case batchingGoal: BatchedByKey =>
           val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
           val f = GpuKeyBatchingIterator.makeFunc(batchingGoal.gpuOrder, output.toArray, targetSize,
             numInputRows, numInputBatches, numOutputRows, numOutputBatches,
             concatTime, opTime, allMetrics)
-          batches.mapPartitions { iter =>
-            f(iter)
-          }
+          GpuCoalesceBatchesRddHelper.executeFuncRdd(batches, f)
       }
     }
+  }
+}
+
+private[rapids] object GpuCoalesceBatchesRddHelper {
+  def executeEmptySchemaRdd(batches: RDD[ColumnarBatch]): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      batches,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+        val numRows = iter.map(_.numRows).sum
+        val combinedCb = new ColumnarBatch(Array.empty, numRows)
+        Iterator.single(combinedCb)
+      })
+  }
+
+  def executeSizeGoalRdd(
+      batches: RDD[ColumnarBatch],
+      dataTypes: Array[DataType],
+      sizeGoal: CoalesceSizeGoal,
+      decompressMemoryTarget: Long,
+      numInputRows: GpuMetric,
+      numInputBatches: GpuMetric,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      concatTime: GpuMetric,
+      opTime: GpuMetric,
+      localCodecConfigs: TableCompressionCodecConfig): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      batches,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+        new GpuCompressionAwareCoalesceIterator(
+          iter, dataTypes, sizeGoal, decompressMemoryTarget,
+          numInputRows, numInputBatches, numOutputRows, numOutputBatches, NoopMetric,
+          concatTime, opTime, "GpuCoalesceBatches",
+          localCodecConfigs)
+      })
+  }
+
+  def executeFuncRdd(
+      batches: RDD[ColumnarBatch],
+      f: Iterator[ColumnarBatch] => Iterator[ColumnarBatch]): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      batches,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => f(iter))
   }
 }

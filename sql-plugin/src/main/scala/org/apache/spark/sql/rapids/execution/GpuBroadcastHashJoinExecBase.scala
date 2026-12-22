@@ -275,6 +275,53 @@ abstract class GpuBroadcastHashJoinExecBase(
       }
     val localIsNullAwareAntiJoin = isNullAwareAntiJoin
     val localJoinId = id
+    GpuBroadcastHashJoinRddExec.executeBhjRdd(
+      rdd, broadcastRelation, buildSchema, streamTime, enableHashTableReuse, localJoinId,
+      joinType, compareNullsEqual, buildSide, buildKeys,
+      cachedPostProjectionKey, cachedBoundBuildKeys, cachedPostProjectionAndClose,
+      hashTableBuilds, hashTableRebuilds, hashTableReuses, postProjectionAndClose,
+      localIsNullAwareAntiJoin, boundBuildKeys, boundStreamKeys, boundConditionLeftRight,
+      condition, left.output.size, right.output.size, streamedPlan.output, joinOptions,
+      numOutputRows, numOutputBatches, opTime, joinTime)
+  }
+
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
+    doColumnarBroadcastJoin()
+  }
+}
+
+private[execution] object GpuBroadcastHashJoinRddExec {
+  def executeBhjRdd(
+      rdd: RDD[ColumnarBatch],
+      broadcastRelation: org.apache.spark.broadcast.Broadcast[Any],
+      buildSchema: org.apache.spark.sql.types.StructType,
+      streamTime: GpuMetric,
+      enableHashTableReuse: Boolean,
+      localJoinId: Int,
+      joinType: JoinType,
+      compareNullsEqual: Boolean,
+      buildSide: GpuBuildSide,
+      buildKeys: Seq[Expression],
+      cachedPostProjectionKey: Seq[Seq[Expression]],
+      cachedBoundBuildKeys: Seq[GpuExpression],
+      cachedPostProjectionAndClose: Option[ColumnarBatch => ColumnarBatch],
+      hashTableBuilds: GpuMetric,
+      hashTableRebuilds: GpuMetric,
+      hashTableReuses: GpuMetric,
+      postProjectionAndClose: Option[ColumnarBatch => ColumnarBatch],
+      localIsNullAwareAntiJoin: Boolean,
+      boundBuildKeys: Seq[GpuExpression],
+      boundStreamKeys: Seq[GpuExpression],
+      boundConditionLeftRight: Option[GpuExpression],
+      condition: Option[Expression],
+      leftOutputSize: Int,
+      rightOutputSize: Int,
+      streamedOutput: Seq[Attribute],
+      joinOptions: JoinOptions,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric,
+      joinTime: GpuMetric): RDD[ColumnarBatch] = {
     rdd.mapPartitions { it =>
       val (broadcastBuiltBatch, streamIter) =
         GpuBroadcastHelper.getBroadcastBuiltBatchAndStreamIter(
@@ -324,18 +371,20 @@ abstract class GpuBroadcastHashJoinExecBase(
               SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY),
               boundStreamKeys)
           }
-          doJoin(builtBatch, nullFilteredStreamIter, joinOptions, numOutputRows,
-            numOutputBatches, opTime, joinTime, hashBackendProvider)
+          GpuHashJoinStaticHelper.doJoinStatic(
+            joinType, buildSide, compareNullsEqual, buildKeys, boundBuildKeys, boundStreamKeys,
+            boundConditionLeftRight, condition, leftOutputSize, rightOutputSize, streamedOutput,
+            builtBatch, nullFilteredStreamIter, joinOptions, numOutputRows, numOutputBatches,
+            opTime, joinTime, hashBackendProvider)
         }
       } else {
         // builtBatch will be closed in doJoin
-        doJoin(builtBatch, streamIter, joinOptions, numOutputRows, numOutputBatches, opTime,
-          joinTime, hashBackendProvider)
+        GpuHashJoinStaticHelper.doJoinStatic(
+          joinType, buildSide, compareNullsEqual, buildKeys, boundBuildKeys, boundStreamKeys,
+          boundConditionLeftRight, condition, leftOutputSize, rightOutputSize, streamedOutput,
+          builtBatch, streamIter, joinOptions, numOutputRows, numOutputBatches,
+          opTime, joinTime, hashBackendProvider)
       }
     }
-  }
-
-  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    doColumnarBroadcastJoin()
   }
 }

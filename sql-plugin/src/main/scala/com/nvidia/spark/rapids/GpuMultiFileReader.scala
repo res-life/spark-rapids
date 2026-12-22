@@ -1409,6 +1409,8 @@ abstract class MultiFileCoalescingPartitionReaderBase(
    * @param clippedSchema the clipped schema is used to calculate the estimated output size
    * @return the HostMemoryBuffer
    */
+  protected def useParentBufferDirectly: Boolean = false
+
   private def readPartFiles(
       chunk: FileMajorBlockChunk,
       clippedSchema: SchemaBase): SpillableHostBuffer = {
@@ -1426,11 +1428,12 @@ abstract class MultiFileCoalescingPartitionReaderBase(
       val tasks = new java.util.ArrayList[Future[AsyncResult[(Seq[DataBlockBase], Long)]]]()
 
       val batchContext = createBatchContext(filesAndBlocks, clippedSchema)
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
       // First, estimate the output file size for the initial allocating.
       //   the estimated size should be >= size of HEAD + Blocks + FOOTER
       val initTotalSize = calculateEstimatedBlocksOutputSize(batchContext)
       val initBuf = withRetryNoSplit[HostMemoryBuffer] {
-        HostMemoryBuffer.allocate(initTotalSize)
+        HostAlloc.alloc(initTotalSize, taskMetrics = taskMetrics)
       }
       val (buffer, bufferSize, footerOffset, outBlocks) =
         closeOnExcept(initBuf) { hmb =>
@@ -1440,10 +1443,11 @@ abstract class MultiFileCoalescingPartitionReaderBase(
           val allOutputBlocks = scala.collection.mutable.ArrayBuffer[DataBlockBase]()
           val tc = TaskContext.get
           val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
+          val directParent = useParentBufferDirectly
           filesAndBlocks.foreach { case (file, blocks) =>
             val fileBlockSize = blocks.map(_.getBlockSize).sum
             // use a single buffer and slice it up for different files if we need
-            val outLocal = hmb.slice(offset, fileBlockSize)
+            val outLocal = if (directParent) hmb else hmb.slice(offset, fileBlockSize)
             // Third, copy the blocks for each file in parallel using background threads
             val runner = getBatchRunner(tc, file, outLocal, blocks, offset, batchContext)
             MultiFileReaderUtils.attachFilePathToMissingFile(runner, file)
@@ -1480,7 +1484,7 @@ abstract class MultiFileCoalescingPartitionReaderBase(
           withResource(new HostMemoryInputStream(buffer, footerOffset)) { in =>
             // realloc memory and copy
             val newBuf = withRetryNoSplit[HostMemoryBuffer] {
-              HostMemoryBuffer.allocate(bufferSize)
+              HostAlloc.alloc(bufferSize, taskMetrics = taskMetrics)
             }
             closeOnExcept(newBuf) { newhmb =>
               withResource(new HostMemoryOutputStream(newhmb)) { out =>

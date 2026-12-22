@@ -1228,8 +1228,9 @@ trait OrcPartitionReaderBase extends OrcCommonFunctions with Logging
       }
 
       val hostBufferSize = estimateOutputSize(ctx, stripes)
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
       val hostBuffer = withRetryNoSplit[HostMemoryBuffer] {
-        HostMemoryBuffer.allocate(hostBufferSize)
+        HostAlloc.alloc(hostBufferSize, taskMetrics = taskMetrics)
       }
       closeOnExcept(hostBuffer) { hmb =>
         withResource(new HostMemoryOutputStream(hmb)) { out =>
@@ -2063,7 +2064,8 @@ private object GpuOrcFileFilterHandler {
       // If we do not get a token then we should not cache this data.
       val cacheToken = FileCache.get.startFooterCache(inputFile)
       cacheToken.foreach { t =>
-        val hmb = closeOnExcept(HostMemoryBuffer.allocate(bbSize, false)) { hmb =>
+        val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+        val hmb = closeOnExcept(HostAlloc.alloc(bbSize, preferPinned = false, taskMetrics)) { hmb =>
           hmb.setBytes(0, bb.array(), 0, bbSize)
           hmb
         }
@@ -2150,7 +2152,8 @@ private object GpuOrcFileFilterHandler {
       GpuTaskMetrics.get.recordPerfioS3BackendOnce()
     }
     try {
-      withResource(HostMemoryBuffer.allocate(length, false)) { hmb =>
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+      withResource(HostAlloc.alloc(length, preferPinned = false, taskMetrics)) { hmb =>
         inputFile.readTail(length, hmb)
         val bytes = new Array[Byte](length)
         hmb.getBytes(bytes, 0, 0, length)
@@ -2202,7 +2205,8 @@ private object GpuOrcFileFilterHandler {
       // If it isn't there, this may be the 0.11.0 version of ORC.
       // Read the first 3 bytes of the file to check for the header
       val header = try {
-        withResource(HostMemoryBuffer.allocate(magicLength, false)) { hmb =>
+        val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+        withResource(HostAlloc.alloc(magicLength, preferPinned = false, taskMetrics)) { hmb =>
           inputFile.readVectored(hmb, Seq(new CopyRange(0, magicLength, 0)).asJava)
           val bytes = new Array[Byte](magicLength)
           hmb.getBytes(bytes, 0, 0, magicLength)
@@ -2614,7 +2618,9 @@ class MultiFileCloudOrcPartitionReader(
       val combinedBufSize = estimateOutputSizeFromBlocks(blockMetas)
 
       // 2) Allocate the buffer with the estimated size
-      val combined = closeOnExcept(HostMemoryBuffer.allocate(combinedBufSize)) { combinedBuf =>
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+      val combined = closeOnExcept(HostAlloc.alloc(combinedBufSize, taskMetrics = taskMetrics)) {
+        combinedBuf =>
         // 3) Build the combined memory file:
         var offset = withResource(new HostMemoryOutputStream(combinedBuf)) { outStream =>
           // a: Write the ORC header
@@ -2659,7 +2665,7 @@ class MultiFileCloudOrcPartitionReader(
           withResource(combinedBuf) { _ =>
             withResource(new HostMemoryInputStream(combinedBuf, offset)) { in =>
               // realloc memory and copy
-              closeOnExcept(HostMemoryBuffer.allocate(newBufferSize)) { newhmb =>
+              closeOnExcept(HostAlloc.alloc(newBufferSize, taskMetrics = taskMetrics)) { newhmb =>
                 withResource(new HostMemoryOutputStream(newhmb)) { out =>
                   IOUtils.copy(in, out)
                 }

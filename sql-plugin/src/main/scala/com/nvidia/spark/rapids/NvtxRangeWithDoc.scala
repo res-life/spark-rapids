@@ -79,6 +79,9 @@ sealed case class NvtxId private(name: String, color: NvtxColor, doc: String) {
   }
 
   def apply[V](block: => V): V = {
+    if (!isEnabled && !isDebug) {
+      return block
+    }
     try {
       push()
       block

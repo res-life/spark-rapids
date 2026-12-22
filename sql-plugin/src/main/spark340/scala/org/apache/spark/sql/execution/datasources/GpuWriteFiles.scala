@@ -163,7 +163,8 @@ case class GpuWriteFilesExec(
     // this argument, the wrap defaults to Seq.empty and Insert's op_time
     // double-counts the entire upstream pipeline.
     val excludeMetrics: Seq[GpuMetric] =
-      getOpTimeNewMetric.toSeq ++ getDescendantOpTimeMetrics
+      (getOpTimeNewMetric.toSeq ++ getDescendantOpTimeMetrics)
+        .filter(_ ne com.nvidia.spark.rapids.NoopMetric)
 
     rddWithNonEmptyPartitions.mapPartitionsInternal { iterator =>
       val sparkStageId = TaskContext.get().stageId()

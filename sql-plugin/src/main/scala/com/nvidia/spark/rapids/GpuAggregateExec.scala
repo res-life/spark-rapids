@@ -453,6 +453,11 @@ class AggHelper(
   private val postStepBound =
     GpuBindReferences.bindGpuReferencesTiered(postStep.toList, postStepAttr.toList, conf, metrics)
 
+  private val isPreStepNoop: Boolean =
+    preStepBound.isPureIdentity(preStepAttributes.length)
+  private val isPostStepNoop: Boolean =
+    postStepBound.isPureIdentity(postStepAttr.length)
+
   /**
    * Apply the "pre" step: preMerge for merge, or pass-through in the update case
    *
@@ -463,15 +468,19 @@ class AggHelper(
   def preProcess(
       toAggregateBatch: ColumnarBatch,
       metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
-    val inputBatch = SpillableColumnarBatch(toAggregateBatch,
-      SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+    if (isPreStepNoop) {
+      SpillableColumnarBatch(toAggregateBatch, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    } else {
+      val inputBatch = SpillableColumnarBatch(toAggregateBatch,
+        SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
 
-    val projectedCb = NvtxRegistry.AGG_PRE_PROCESS {
-      preStepBound.projectAndCloseWithRetrySingleBatch(inputBatch)
+      val projectedCb = NvtxRegistry.AGG_PRE_PROCESS {
+        preStepBound.projectAndCloseWithRetrySingleBatch(inputBatch)
+      }
+      SpillableColumnarBatch(
+        projectedCb,
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     }
-    SpillableColumnarBatch(
-      projectedCb,
-      SpillPriorities.ACTIVE_BATCHING_PRIORITY)
   }
 
   def aggregate(preProcessed: ColumnarBatch, numAggs: GpuMetric): ColumnarBatch = {
@@ -559,25 +568,27 @@ class AggHelper(
    * @param preProcessed the batch after the "pre" step
    * @return a Table that has been cuDF aggregated
    */
+  private lazy val cachedGroupOptions: cudf.GroupByOptions = cudf.GroupByOptions.builder()
+    .withIgnoreNullKeys(false)
+    .withKeysSorted(doSortAgg)
+    .build()
+
+  private lazy val cachedCudfAggsOnColumn: Seq[cudf.GroupByAggregationOnColumn] =
+    cudfAggregates.zip(aggOrdinals).map {
+      case (cudfAgg, ord) => cudfAgg.groupByAggregate.onColumn(ord)
+    }.toSeq
+
+  private lazy val cachedPostStepDataTypes: Array[DataType] = postStepDataTypes.toArray
+
   def performGroupByAggregation(preProcessed: ColumnarBatch): ColumnarBatch = {
     NvtxRegistry.AGG_GROUPBY {
       withResource(GpuColumnVector.from(preProcessed)) { preProcessedTbl =>
-        val groupOptions = cudf.GroupByOptions.builder()
-          .withIgnoreNullKeys(false)
-          .withKeysSorted(doSortAgg)
-          .build()
-
-        val cudfAggsOnColumn = cudfAggregates.zip(aggOrdinals).map {
-          case (cudfAgg, ord) => cudfAgg.groupByAggregate.onColumn(ord)
-        }
-
-        // perform the aggregate
         val aggTbl = preProcessedTbl
-          .groupBy(groupOptions, groupingOrdinals: _*)
-          .aggregate(cudfAggsOnColumn.toSeq: _*)
+          .groupBy(cachedGroupOptions, groupingOrdinals: _*)
+          .aggregate(cachedCudfAggsOnColumn: _*)
 
         withResource(aggTbl) { _ =>
-          GpuColumnVector.from(aggTbl, postStepDataTypes.toArray)
+          GpuColumnVector.from(aggTbl, cachedPostStepDataTypes)
         }
       }
     }
@@ -596,24 +607,32 @@ class AggHelper(
   def postProcess(
       aggregatedSpillable: SpillableColumnarBatch,
       metrics: GpuHashAggregateMetrics): SpillableColumnarBatch = {
-    val postProcessed = NvtxRegistry.AGG_POST_PROCESS {
-      postStepBound.projectAndCloseWithRetrySingleBatch(aggregatedSpillable)
+    if (isPostStepNoop) {
+      aggregatedSpillable
+    } else {
+      val postProcessed = NvtxRegistry.AGG_POST_PROCESS {
+        postStepBound.projectAndCloseWithRetrySingleBatch(aggregatedSpillable)
+      }
+      SpillableColumnarBatch(
+        postProcessed,
+        SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     }
-    SpillableColumnarBatch(
-      postProcessed,
-      SpillPriorities.ACTIVE_BATCHING_PRIORITY)
   }
 
   def postProcess(input: Iterator[SpillableColumnarBatch],
       metrics: GpuHashAggregateMetrics): Iterator[SpillableColumnarBatch] = {
-    val computeAggTime = metrics.computeAggTime
-    val opTime = metrics.opTime
-    input.map { aggregated =>
-      NvtxIdWithMetrics(NvtxRegistry.POST_PROCESS_AGG, computeAggTime, opTime) {
-        val postProcessed = postStepBound.projectAndCloseWithRetrySingleBatch(aggregated)
-        SpillableColumnarBatch(
-          postProcessed,
-          SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+    if (isPostStepNoop) {
+      input
+    } else {
+      val computeAggTime = metrics.computeAggTime
+      val opTime = metrics.opTime
+      input.map { aggregated =>
+        NvtxIdWithMetrics(NvtxRegistry.POST_PROCESS_AGG, computeAggTime, opTime) {
+          val postProcessed = postStepBound.projectAndCloseWithRetrySingleBatch(aggregated)
+          SpillableColumnarBatch(
+            postProcessed,
+            SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
       }
     }
   }

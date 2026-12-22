@@ -242,10 +242,30 @@ class GpuBatchedBoundedWindowExec(
     val boundOrderSpec = GpuBindReferences.bindReferences(gpuOrderSpec, child.output,
       allMetrics)
 
-    child.executeColumnar().mapPartitions { iter =>
-      new GpuBatchedBoundedWindowIterator(iter, boundWindowOps, boundPartitionSpec,
-        boundOrderSpec, output.map(_.dataType).toArray, minPreceding, maxFollowing,
-        numOutputBatches, numOutputRows, opTime)
-    }
+    GpuBatchedBoundedWindowRddHelper.executeRdd(
+      child.executeColumnar(), boundWindowOps, boundPartitionSpec, boundOrderSpec,
+      output.map(_.dataType).toArray, minPreceding, maxFollowing,
+      numOutputBatches, numOutputRows, opTime)
+  }
+}
+private[window] object GpuBatchedBoundedWindowRddHelper {
+  def executeRdd(
+      rdd: RDD[ColumnarBatch],
+      boundWindowOps: Seq[GpuExpression],
+      boundPartitionSpec: Seq[GpuExpression],
+      boundOrderSpec: Seq[SortOrder],
+      outTypes: Array[DataType],
+      minPreceding: Int,
+      maxFollowing: Int,
+      numOutputBatches: GpuMetric,
+      numOutputRows: GpuMetric,
+      opTime: GpuMetric): RDD[ColumnarBatch] = {
+    org.apache.spark.rdd.GpuRddUtils.mapPartitionsNoClean(
+      rdd,
+      (_: org.apache.spark.TaskContext, _: Int, iter: Iterator[ColumnarBatch]) => {
+        new GpuBatchedBoundedWindowIterator(iter, boundWindowOps, boundPartitionSpec,
+          boundOrderSpec, outTypes, minPreceding, maxFollowing,
+          numOutputBatches, numOutputRows, opTime)
+      })
   }
 }

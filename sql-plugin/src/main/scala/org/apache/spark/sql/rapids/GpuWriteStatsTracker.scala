@@ -75,12 +75,12 @@ class GpuWriteTaskStatsTracker(
  * as DriverMetricUpdates.
  */
 class GpuWriteJobStatsTracker(
-    serializableHadoopConf: SerializableConfiguration,
+    @transient serializableHadoopConf: SerializableConfiguration,
     @transient driverSideMetrics: Map[String, GpuMetric],
     taskMetrics: Map[String, GpuMetric])
     extends BasicColumnarWriteJobStatsTracker(serializableHadoopConf, driverSideMetrics) {
   override def newTaskInstance(): ColumnarWriteTaskStatsTracker = {
-    new GpuWriteTaskStatsTracker(serializableHadoopConf.value, taskMetrics)
+    new GpuWriteTaskStatsTracker(resolvedHadoopConf, taskMetrics)
   }
 
   /**

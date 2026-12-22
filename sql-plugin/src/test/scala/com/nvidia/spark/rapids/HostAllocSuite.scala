@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.util.concurrent.{ExecutionException, Future, LinkedBlockingQueue, TimeoutException, TimeUnit}
 
-import ai.rapids.cudf.{HostMemoryBuffer, PinnedMemoryPool, Rmm, RmmAllocationMode}
+import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool, Rmm, RmmAllocationMode}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.jni.{RmmSpark, RmmSparkThreadState, TaskPriority, ThreadStateRegistry}
 import com.nvidia.spark.rapids.spill._
@@ -766,5 +766,84 @@ class HostAllocSuite extends AnyFunSuite with BeforeAndAfterEach with
         ThreadStateRegistry.disablePrintStackTraceCausingThreadBlocked()
       }
     }
+  }
+
+  test("per-tier accounting distinguishes pinned, pooled pageable, and raw fallback") {
+    PinnedMemoryPool.initialize(4096)
+    PageableMemoryPool.initialize(8192, 1)
+    HostAlloc.initialize(4096)
+
+    withResource(HostAlloc.alloc(4096, preferPinned = true)) { pinned =>
+      assert(pinned.getLength == 4096)
+      assert(HostAlloc.getPinnedAllocatedBytes == 4096)
+      assert(HostAlloc.getPageablePooledAllocatedBytes == 0)
+      assert(HostAlloc.getRawAllocatedBytes == 0)
+      withResource(HostAlloc.alloc(8192, preferPinned = false)) { pooled =>
+        assert(pooled.getLength == 8192)
+        assert(HostAlloc.getPageablePooledAllocatedBytes == 8192)
+        assert(HostAlloc.getRawAllocatedBytes == 0)
+        withResource(HostAlloc.alloc(4096, preferPinned = false)) { raw =>
+          assert(raw.getLength == 4096)
+          assert(HostAlloc.getRawAllocatedBytes == 4096)
+        }
+        assert(HostAlloc.getRawAllocatedBytes == 0)
+      }
+      assert(HostAlloc.getPageablePooledAllocatedBytes == 0)
+    }
+    assert(HostAlloc.getPinnedAllocatedBytes == 0)
+
+    // Oversized preferPinned=false must fail fast instead of looping.
+    assertThrows[IllegalArgumentException] {
+      HostAlloc.alloc(16384, preferPinned = false)
+    }
+    assert(HostAlloc.tryAlloc(16384, preferPinned = false).isEmpty)
+
+    // Zero-byte allocation on PooledHostAlloc must not throw from PageableMemoryPool.
+    withResource(HostAlloc.alloc(0, preferPinned = false)) { zero =>
+      assert(zero.getLength == 0)
+    }
+  }
+
+  test("Dekker fast path wakes blocked CPU allocators without lost wakeups") {
+    RmmSpark.clearEventHandler()
+    RmmSpark.setEventHandler(
+      new DeviceMemoryEventHandler(SpillFramework.stores.deviceStore, None, 0))
+    PinnedMemoryPool.initialize(0)
+    val chunk = 64L * 1024
+    // Only 2 chunks fit at once across 6 concurrent task threads.
+    HostAlloc.initialize(chunk * 2)
+
+    assert(RmmSpark.canSkipCpuRmmFastPath())
+    failAfter(Span(30, Seconds)) {
+      val threads = (1 to 6).map { i =>
+        val t = new TaskThread(s"dekker-task-$i", i)
+        t.initialize()
+        t
+      }
+      try {
+        val futures = threads.map { t =>
+          t.doIt(new TaskThreadOp[Void]() {
+            override def doIt(): Void = {
+              var iter = 0
+              while (iter < 40) {
+                RmmRapidsRetryIterator.withRetryNoSplit {
+                  withResource(HostAlloc.alloc(chunk, preferPinned = false)) { buf =>
+                    assert(buf.getLength == chunk)
+                    Thread.`yield`()
+                  }
+                }
+                iter += 1
+              }
+              null
+            }
+          })
+        }
+        futures.foreach(_.get(30, TimeUnit.SECONDS))
+      } finally {
+        threads.foreach(_.done.get(5, TimeUnit.SECONDS))
+      }
+    }
+    assert(HostAlloc.getUsageRatio() == 0.0)
+    assert(RmmSpark.canSkipCpuRmmFastPath())
   }
 }

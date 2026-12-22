@@ -43,7 +43,7 @@ import org.apache.spark.sql.connector.read.PartitionReader
 import org.apache.spark.sql.execution.QueryExecutionException
 import org.apache.spark.sql.execution.datasources.{HadoopFileLinesReader, PartitionedFile}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{ExceptionTimeParserPolicy, GpuToTimestamp, LegacyTimeParserPolicy}
+import org.apache.spark.sql.rapids.{ExceptionTimeParserPolicy, GpuTaskMetrics, GpuToTimestamp, LegacyTimeParserPolicy}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
@@ -138,13 +138,14 @@ class FilterCsvEmptyHostLineBuffererFactory(
 class HostLineBufferer(size: Long,
                        separator: Array[Byte],
                        filterEmpty: Boolean) extends LineBufferer {
-  private var buffer = HostMemoryBuffer.allocate(size)
+  private var taskMetrics: GpuTaskMetrics = GpuTaskMetrics.getRegisteredOrNull
+  private var buffer = HostAlloc.alloc(size, taskMetrics = taskMetrics)
   private var location: Long = 0
   private var numLines: Int = 0
 
   def grow(needed: Long): Unit = {
     val newSize = math.max(buffer.getLength * 2, needed)
-    closeOnExcept(HostMemoryBuffer.allocate(newSize)) { newBuff =>
+    closeOnExcept(HostAlloc.alloc(newSize, taskMetrics = taskMetrics)) { newBuff =>
       newBuff.copyFromHostBuffer(0, buffer, 0, buffer.getLength)
       buffer.close()
       buffer = newBuff
@@ -176,10 +177,12 @@ class HostLineBufferer(size: Long,
   def getBufferAndRelease: HostMemoryBuffer = {
     val ret = buffer
     buffer = null
+    taskMetrics = null
     ret
   }
 
   override def close(): Unit = {
+    taskMetrics = null
     if (buffer != null) {
       buffer.close()
       buffer = null
@@ -197,13 +200,15 @@ object HostStringColBuffererFactory extends LineBuffererFactory[HostStringColBuf
  * Buffer the lines as a HostColumnVector of strings, one per line.
  */
 class HostStringColBufferer(size: Long, separator: Array[Byte]) extends LineBufferer {
+  private var taskMetrics: GpuTaskMetrics = GpuTaskMetrics.getRegisteredOrNull
   // We had to jump through some hoops so that we could grow the string columns dynamically
   //  might be nice to have this in CUDF, but this works fine too.
-  private var dataBuffer = HostMemoryBuffer.allocate(size)
+  private var dataBuffer = HostAlloc.alloc(size, taskMetrics = taskMetrics)
   private var dataLocation: Long = 0
   private var rowsAllocated: Int = Math.max((size / 200).toInt, 512)
-  private var offsetsBuffer = HostMemoryBuffer.allocate((rowsAllocated + 1) *
-      DType.INT32.getSizeInBytes)
+  private var offsetsBuffer = HostAlloc.alloc(
+    (rowsAllocated + 1) * DType.INT32.getSizeInBytes,
+    taskMetrics = taskMetrics)
   private var numRows: Int = 0
 
   override def getLength: Long = dataLocation
@@ -213,8 +218,9 @@ class HostStringColBufferer(size: Long, separator: Array[Byte]) extends LineBuff
   override def add(line: Array[Byte], lineOffset: Int, lineLen: Int): Unit = {
     if (numRows + 1 > rowsAllocated) {
       val newRowsAllocated = math.min(rowsAllocated * 2, Int.MaxValue - 1)
-      val tmpBuffer =
-        HostMemoryBuffer.allocate((newRowsAllocated + 1) * DType.INT32.getSizeInBytes)
+      val tmpBuffer = HostAlloc.alloc(
+        (newRowsAllocated + 1) * DType.INT32.getSizeInBytes,
+        taskMetrics = taskMetrics)
       tmpBuffer.copyFromHostBuffer(0, offsetsBuffer, 0, offsetsBuffer.getLength)
       offsetsBuffer.close()
       offsetsBuffer = tmpBuffer
@@ -223,7 +229,7 @@ class HostStringColBufferer(size: Long, separator: Array[Byte]) extends LineBuff
 
     if (dataLocation + lineLen > dataBuffer.getLength) {
       val newSize = math.max(dataBuffer.getLength * 2, lineLen)
-      closeOnExcept(HostMemoryBuffer.allocate(newSize)) { newBuff =>
+      closeOnExcept(HostAlloc.alloc(newSize, taskMetrics = taskMetrics)) { newBuff =>
         newBuff.copyFromHostBuffer(0, dataBuffer, 0, dataLocation)
         dataBuffer.close()
         dataBuffer = newBuff
@@ -242,11 +248,13 @@ class HostStringColBufferer(size: Long, separator: Array[Byte]) extends LineBuff
       dataBuffer, null, offsetsBuffer, new util.ArrayList[HostColumnVectorCore]())) { hostRet =>
       dataBuffer = null
       offsetsBuffer = null
+      taskMetrics = null
       hostRet.copyToDevice()
     }
   }
 
   override def close(): Unit = {
+    taskMetrics = null
     if (dataBuffer != null) {
       dataBuffer.close()
       dataBuffer = null

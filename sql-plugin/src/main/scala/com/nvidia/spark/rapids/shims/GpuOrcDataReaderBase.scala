@@ -23,7 +23,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.HostMemoryBuffer
-import com.nvidia.spark.rapids.{GpuMetric, HostMemoryOutputStream, NoopMetric}
+import com.nvidia.spark.rapids.{GpuMetric, HostAlloc, HostMemoryOutputStream, NoopMetric}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.filecache.FileCache
 import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
@@ -162,7 +162,8 @@ abstract class GpuOrcDataReaderBase(
         missMetric += 1
         missSizeMetric += tailLength
         try {
-          withResource(HostMemoryBuffer.allocate(tailLength, false)) { hmb =>
+          val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+          withResource(HostAlloc.alloc(tailLength, preferPinned = false, taskMetrics)) { hmb =>
             readRangesToHostMemory(hmb, Seq(new CopyRange(offset, tailLength, 0)))
             // A direct ByteBuffer makes ORC use Hadoop's native direct decompressor, whose JNI
             // implementation may be unavailable. Copy to heap memory to use ORC's portable path.
@@ -330,7 +331,9 @@ abstract class GpuOrcDataReaderBase(
     val remoteReads = coalesceRemoteReads(packedRemoteReads.toSeq, Int.MaxValue)
     if (remoteReads.nonEmpty) {
       require(totalRemoteOutputSize > 0, "Remote ORC read data must not be empty")
-      withResource(HostMemoryBuffer.allocate(totalRemoteOutputSize, false)) { remoteData =>
+      val taskMetrics = GpuTaskMetrics.getRegisteredOrNull
+      withResource(HostAlloc.alloc(totalRemoteOutputSize, preferPinned = false, taskMetrics)) {
+        remoteData =>
         val copyRanges = remoteReads.map(_.range)
         try {
           readRangesToHostMemory(remoteData, copyRanges)

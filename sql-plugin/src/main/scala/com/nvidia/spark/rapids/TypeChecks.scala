@@ -180,13 +180,39 @@ final class TypeSig private(
     }
   }
 
+  private[this] val initMask: Long = {
+    var m = 0L
+    val it = initialTypes.iterator
+    while (it.hasNext) {
+      val id = it.next().id
+      require(id >= 0 && id < 64, s"TypeEnum id out of 64-bit mask range: $id")
+      m |= (1L << id)
+    }
+    m
+  }
+
   /**
    * Check if this type is supported by the plugin or not.
    * @param dataType the data type to be checked
    * @return true if it is allowed else false.
    */
-  def isSupportedByPlugin(dataType: DataType): Boolean =
-    isSupported(initialTypes, dataType)
+  def isSupportedByPlugin(dataType: DataType): Boolean = dataType match {
+    case IntegerType => (initMask & (1L << TypeEnum.INT.id)) != 0L
+    case LongType => (initMask & (1L << TypeEnum.LONG.id)) != 0L
+    case StringType => (initMask & (1L << TypeEnum.STRING.id)) != 0L
+    case dt: DecimalType =>
+      ((initMask & (1L << TypeEnum.DECIMAL.id)) != 0L) && dt.precision <= maxAllowedDecimalPrecision
+    case DoubleType => (initMask & (1L << TypeEnum.DOUBLE.id)) != 0L
+    case DateType => (initMask & (1L << TypeEnum.DATE.id)) != 0L
+    case BooleanType => (initMask & (1L << TypeEnum.BOOLEAN.id)) != 0L
+    case FloatType => (initMask & (1L << TypeEnum.FLOAT.id)) != 0L
+    case ShortType => (initMask & (1L << TypeEnum.SHORT.id)) != 0L
+    case ByteType => (initMask & (1L << TypeEnum.BYTE.id)) != 0L
+    case TimestampType => (initMask & (1L << TypeEnum.TIMESTAMP.id)) != 0L
+    case NullType => (initMask & (1L << TypeEnum.NULL.id)) != 0L
+    case BinaryType => (initMask & (1L << TypeEnum.BINARY.id)) != 0L
+    case _ => isSupported(initialTypes, dataType)
+  }
 
   private [this] def isLitOnly(dataType: DataType): Boolean = dataType match {
     case BooleanType => litOnlyTypes.contains(TypeEnum.BOOLEAN)
@@ -815,33 +841,63 @@ class ExecChecks private(
     override val shown: Boolean = true)
     extends TypeChecks[Map[String, SupportLevel]] {
 
+  private def allAttrsSupported(sig: TypeSig, attrs: Seq[Attribute]): Boolean = {
+    val it = attrs.iterator
+    while (it.hasNext) {
+      if (!sig.isSupportedByPlugin(it.next().dataType)) return false
+    }
+    true
+  }
+
   override def tag(rapidsMeta: RapidsMeta[_, _, _]): Unit = {
     val meta = rapidsMeta.asInstanceOf[SparkPlanMeta[_]]
 
     // expression.toString to capture ids in not-on-GPU tags
     def toStructField(a: Attribute) = StructField(name = a.toString(), dataType = a.dataType)
 
-    tagUnsupportedTypes(meta, check, meta.outputAttributes.map(toStructField),
-      "unsupported data types in output: %s")
-    tagUnsupportedTypes(meta, check, meta.childPlans.flatMap(_.outputAttributes.map(toStructField)),
-      "unsupported data types in input: %s")
-
-    val namedChildExprs = meta.namedChildExprs
-
-    val missing = namedChildExprs.keys.filterNot(namedChecks.contains)
-    if (missing.nonEmpty) {
-      throw new IllegalStateException(s"${meta.getClass.getSimpleName} " +
-        s"is missing ExecChecks for ${missing.mkString(",")}")
+    val outAttrs = meta.outputAttributes
+    if (!allAttrsSupported(check, outAttrs)) {
+      tagUnsupportedTypes(meta, check, outAttrs.map(toStructField),
+        "unsupported data types in output: %s")
+    }
+    val cps = meta.childPlans
+    var allInputsOk = true
+    val cpIt = cps.iterator
+    while (cpIt.hasNext && allInputsOk) {
+      if (!allAttrsSupported(check, cpIt.next().outputAttributes)) allInputsOk = false
+    }
+    if (!allInputsOk) {
+      tagUnsupportedTypes(meta, check, cps.flatMap(_.outputAttributes.map(toStructField)),
+        "unsupported data types in input: %s")
     }
 
-    namedChecks.foreach {
-      case (fieldName, pc) =>
-        val fieldMeta = namedChildExprs(fieldName)
-          .flatMap(_.typeMeta.dataType)
-          .zipWithIndex
-          .map(t => StructField(s"c${t._2}", t._1))
-        tagUnsupportedTypes(meta, pc.cudf, fieldMeta,
-          s"unsupported data types in '$fieldName': %s")
+    val namedChildExprs = meta.namedChildExprs
+    if (namedChildExprs.nonEmpty || namedChecks.nonEmpty) {
+      val kIt = namedChildExprs.keysIterator
+      while (kIt.hasNext) {
+        if (!namedChecks.contains(kIt.next())) {
+          val missing = namedChildExprs.keys.filterNot(namedChecks.contains)
+          throw new IllegalStateException(s"${meta.getClass.getSimpleName} " +
+            s"is missing ExecChecks for ${missing.mkString(",")}")
+        }
+      }
+      val ncIt = namedChecks.iterator
+      while (ncIt.hasNext) {
+        val (fieldName, pc) = ncIt.next()
+        val exprs = namedChildExprs(fieldName)
+        var allOk = true
+        val eIt = exprs.iterator
+        while (eIt.hasNext && allOk) {
+          val dtOpt = eIt.next().typeMeta.dataType
+          if (dtOpt.isDefined && !pc.cudf.isSupportedByPlugin(dtOpt.get)) allOk = false
+        }
+        if (!allOk) {
+          val fieldMeta = exprs.flatMap(_.typeMeta.dataType).zipWithIndex
+            .map(t => StructField(s"c${t._2}", t._1))
+          tagUnsupportedTypes(meta, pc.cudf, fieldMeta,
+            s"unsupported data types in '$fieldName': %s")
+        }
+      }
     }
   }
 

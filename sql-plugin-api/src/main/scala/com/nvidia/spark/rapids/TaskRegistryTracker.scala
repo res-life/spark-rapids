@@ -33,11 +33,15 @@ object TaskRegistryTracker {
   private val taskToThread = new util.HashMap[Long, ArrayBuffer[Long]]()
   private val registeredThreads = new util.HashSet[Long]()
   private val dedicatedTaskThreads = new util.HashSet[Long]()
+  private val clearEpoch = new java.util.concurrent.atomic.AtomicLong(0L)
+  // Per-thread cache: [epoch, taskAttemptId, isDedicated(0/1)]
+  private val tlState = ThreadLocal.withInitial[Array[Long]](() => Array(-1L, -1L, 0L))
 
   /**
    * Clear the registry. This is used for tests
    */
   def clearRegistry(): Unit = synchronized {
+    clearEpoch.incrementAndGet()
     val copied = new java.util.HashSet(taskToThread.keySet())
     copied.forEach { taskId =>
       taskIsDone(taskId)
@@ -67,18 +71,27 @@ object TaskRegistryTracker {
    * If the thread is a spark task thread, then set `addDedicatedThread` to true.
    * @param addDedicatedThread whether this thread is the spark specific task thread.
    */
-  def registerThreadForRetry(addDedicatedThread: Boolean = false): Unit = synchronized {
+  def registerThreadForRetry(addDedicatedThread: Boolean = false): Unit = {
     val tc = TaskContext.get()
-    if (
-      tc != null &&
-        !RmmSpark.isThreadWorkingOnTaskAsPoolThread // check if the thread is a pool thread
-    ) {
-      // If we don't have a TaskContext we are either in a test or in some other thread
-      // If it is some other thread, then they are responsible to make sure things are
-      // registered properly themselves. If it is a test, well you need to update your
-      // test code to make this work properly.
+    if (tc == null) {
+      return
+    }
+    val taskId = tc.taskAttemptId()
+    val curEpoch = clearEpoch.get()
+    val st = tlState.get()
+    if (st(0) == curEpoch && st(1) == taskId && (!addDedicatedThread || st(2) == 1L)) {
+      return
+    }
+    registerThreadForRetrySlow(tc, taskId, addDedicatedThread, st)
+  }
+
+  private def registerThreadForRetrySlow(
+      tc: TaskContext,
+      taskId: Long,
+      addDedicatedThread: Boolean,
+      st: Array[Long]): Unit = synchronized {
+    if (!RmmSpark.isThreadWorkingOnTaskAsPoolThread) {
       val threadId = RmmSpark.getCurrentThreadId
-      val taskId = tc.taskAttemptId()
       if (registeredThreads.add(threadId)) {
         if (addDedicatedThread) {
           RmmSpark.currentThreadIsDedicatedToTask(taskId)
@@ -94,6 +107,11 @@ object TaskRegistryTracker {
         }
       } else if (addDedicatedThread && dedicatedTaskThreads.add(threadId)) {
         RmmSpark.currentThreadIsDedicatedToTask(taskId)
+      }
+      st(0) = clearEpoch.get()
+      st(1) = taskId
+      if (addDedicatedThread) {
+        st(2) = 1L
       }
     }
   }

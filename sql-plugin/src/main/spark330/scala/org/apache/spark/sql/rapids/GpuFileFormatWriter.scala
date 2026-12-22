@@ -145,7 +145,7 @@ object GpuFileFormatWriter extends Logging {
 
     val description = new GpuWriteJobDescription(
       uuid = UUID.randomUUID.toString,
-      serializableHadoopConf = new SerializableConfiguration(job.getConfiguration),
+      rawSerializableHadoopConf = new SerializableConfiguration(job.getConfiguration),
       outputWriterFactory = outputWriterFactory,
       allColumns = finalOutputSpec.outputColumns,
       dataColumns = dataColumns,
@@ -196,6 +196,7 @@ object GpuFileFormatWriter extends Logging {
     }
     val concurrentWritersEnabled = maxWriters > 0 && sortColumns.isEmpty
 
+    org.apache.spark.rdd.GpuRddUtils.withCachedCallSite(sparkSession.sparkContext) {
     try {
       val (rdd, concurrentOutputWriterSpec) = if (orderingMatched) {
         (empty2NullPlan.executeColumnar(), None)
@@ -267,7 +268,8 @@ object GpuFileFormatWriter extends Logging {
       }
       // distinct: a reused descendant reached via multiple GpuExec roots must be
       // excluded once, not once per path (double-exclusion would under-count).
-      val excludeMetrics = collectExcludeMetrics(plan, Set.empty).distinct
+      val excludeMetrics = collectExcludeMetrics(plan, Set.empty)
+        .filter(_ ne NoopMetric).distinct
 
       // SPARK-41448 map reduce job IDs need to consistent across attempts for correctness
       val jobTrackerId = SparkHadoopWriterUtils.createJobTrackerID(new Date)
@@ -308,6 +310,7 @@ object GpuFileFormatWriter extends Logging {
       committer.abortJob(job)
       throw new SparkException("Job aborted.", cause)
     }
+    }
   }
 
   /** Writes data out in a single Spark task. */
@@ -329,8 +332,9 @@ object GpuFileFormatWriter extends Logging {
 
     // Set up the attempt context required to use in the output committer.
     val taskAttemptContext: TaskAttemptContext = {
-      // Set up the configuration object
-      val hadoopConf = description.serializableHadoopConf.value
+      // Clone the configuration before setting task-specific properties so shared broadcast
+      // configurations are never mutated concurrently across tasks.
+      val hadoopConf = new Configuration(description.serializableHadoopConf.value)
       hadoopConf.set("mapreduce.job.id", jobId.toString)
       hadoopConf.set("mapreduce.task.id", taskAttemptId.getTaskID.toString)
       hadoopConf.set("mapreduce.task.attempt.id", taskAttemptId.toString)
