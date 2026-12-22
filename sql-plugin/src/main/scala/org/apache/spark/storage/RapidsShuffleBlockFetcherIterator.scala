@@ -856,14 +856,19 @@ final class RapidsShuffleBlockFetcherIterator(
             }
             if (in != null) {
               try {
-                input = streamWrapper(blockId, in)
+                input = if (useDirectLz4 && !blockId.isShuffleChunk) {
+                  new ZeroCopyLz4InputStream(in)
+                } else {
+                  streamWrapper(blockId, in)
+                }
                 // If the stream is compressed or wrapped, then we optionally decompress/unwrap the
                 // first maxBytesInFlight/3 bytes into memory, to check for corruption in that
                 // portion of the data. But even if 'detectCorruptUseExtraMemory' configuration is
                 // off, or if the corruption is later, we'll still detect the corruption later in
                 // the stream.
                 streamCompressedOrEncrypted = !input.eq(in)
-                if (streamCompressedOrEncrypted && detectCorruptUseExtraMemory) {
+                if (streamCompressedOrEncrypted && detectCorruptUseExtraMemory &&
+                    !input.isInstanceOf[ZeroCopyLz4InputStream]) {
                   // TODO: manage the memory used here, and spill it into disk in case of OOM.
                   input = Utils.copyStreamUpTo(input, maxBytesInFlight / 3)
                 }

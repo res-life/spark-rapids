@@ -629,6 +629,21 @@ class ZeroCopyLz4InputStreamSuite extends AnyFunSuite {
         withResource(new ZeroCopyLz4InputStream(heapManaged)) { in =>
           verifyStream(in, recs)
         }
+
+        // 4. Direct InputStream constructor with short segmented reads (skipMerge catalog path)
+        var closed = false
+        val segIn = new ByteArrayInputStream(bytes) {
+          override def read(b: Array[Byte], off: Int, len: Int): Int =
+            super.read(b, off, math.min(13, len))
+          override def close(): Unit = {
+            closed = true
+            super.close()
+          }
+        }
+        withResource(new ZeroCopyLz4InputStream(segIn)) { in =>
+          verifyStream(in, recs)
+        }
+        assert(closed, s"$label did not close underlying InputStream")
       }
     } finally {
       SpillFramework.shutdown()
