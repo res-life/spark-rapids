@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids.fileio;
 
+import com.nvidia.spark.rapids.ShimLoader;
 import com.nvidia.spark.rapids.ShimReflectionUtils;
 import com.nvidia.spark.rapids.internal.config.CudfConfKeys;
 import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO;
@@ -107,7 +108,22 @@ public final class FileIOConfig implements Serializable {
         Class<?> rawClass;
         try {
             ClassLoader loader = UnshimmedTrampolineUtil.sparkClassLoader();
-            rawClass = Class.forName(impl, false, loader);
+            try {
+                rawClass = Class.forName(impl, false, loader);
+            } catch (ClassNotFoundException e) {
+                try {
+                    ClassLoader shimLoader = ShimLoader.getShimClassLoader();
+                    if (shimLoader == null || shimLoader == loader) {
+                        throw e;
+                    }
+                    rawClass = Class.forName(impl, false, shimLoader);
+                } catch (ClassNotFoundException | RuntimeException shimFailure) {
+                    if (shimFailure != e) {
+                        e.addSuppressed(shimFailure);
+                    }
+                    throw e;
+                }
+            }
         } catch (ClassNotFoundException e) {
             throw new IllegalArgumentException(selector + "=" + impl + " class not found", e);
         } catch (LinkageError e) {
@@ -121,10 +137,15 @@ public final class FileIOConfig implements Serializable {
                 throw new IllegalArgumentException(selector + "=" + impl
                         + " must be a public concrete RapidsFileIO implementation");
             }
-            return ioClass.getConstructor(Map.class);
+            try {
+                return ioClass.getConstructor(Map.class, Configuration.class);
+            } catch (NoSuchMethodException ignored) {
+                return ioClass.getConstructor(Map.class);
+            }
         } catch (ReflectiveOperationException | ClassCastException | LinkageError e) {
             throw new IllegalArgumentException(selector + "=" + impl
-                    + " must implement RapidsFileIO and have a public java.util.Map constructor", e);
+                    + " must implement RapidsFileIO and have a public (java.util.Map) or"
+                    + " (java.util.Map, org.apache.hadoop.conf.Configuration) constructor", e);
         }
     }
 
@@ -137,7 +158,12 @@ public final class FileIOConfig implements Serializable {
                 return ShimReflectionUtils.loadClass(HADOOP_IMPL).asSubclass(RapidsFileIO.class)
                         .getConstructor(Configuration.class).newInstance(hadoopConf);
             }
-            return customConstructor().newInstance(Collections.unmodifiableMap(options));
+            Constructor<? extends RapidsFileIO> ctor = customConstructor();
+            Map<String, String> readOnlyOptions = Collections.unmodifiableMap(options);
+            if (ctor.getParameterCount() == 2) {
+                return ctor.newInstance(readOnlyOptions, hadoopConf);
+            }
+            return ctor.newInstance(readOnlyOptions);
         } catch (InvocationTargetException e) {
             throw new IllegalArgumentException("Failed to initialize " + selector + "=" + impl,
                     e.getCause());
