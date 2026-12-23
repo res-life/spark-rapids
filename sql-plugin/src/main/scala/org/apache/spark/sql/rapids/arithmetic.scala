@@ -158,6 +158,9 @@ object GpuAnsi {
   def needBasicOpOverflowCheck(dt: DataType): Boolean =
     dt.isInstanceOf[IntegralType]
 
+  def isIntervalOverflowChecked(dt: DataType): Boolean =
+    GpuTypeShims.isSupportedDayTimeType(dt) || GpuTypeShims.isSupportedYearMonthType(dt)
+
   def minValueScalar(dt: DataType): Scalar = dt match {
     case ByteType => Scalar.fromByte(Byte.MinValue)
     case ShortType => Scalar.fromShort(Short.MinValue)
@@ -206,8 +209,9 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
 
   override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
 
-  override def hasSideEffects: Boolean = super.hasSideEffects ||
-    (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
+  override lazy val hasSideEffects: Boolean = super.hasSideEffects ||
+    (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) ||
+    GpuAnsi.isIntervalOverflowChecked(dataType)
 
   override def doColumnar(input: GpuColumnVector) : ColumnVector = {
     if (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) {
@@ -304,8 +308,9 @@ case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpr
   override protected def astJitCompatible: Boolean =
     !failOnError && dataType.isInstanceOf[IntegralType]
 
-  override def hasSideEffects: Boolean = super.hasSideEffects ||
-    (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
+  override lazy val hasSideEffects: Boolean = super.hasSideEffects ||
+    (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) ||
+    GpuAnsi.isIntervalOverflowChecked(dataType)
 
   override def doColumnar(input: GpuColumnVector) : ColumnVector = {
     if (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) {
@@ -348,8 +353,8 @@ abstract class GpuAddBase extends CudfBinaryArithmetic with Serializable {
   override protected def astJitCompatible: Boolean =
     !failOnError && dataType.isInstanceOf[IntegralType]
 
-  override def hasSideEffects: Boolean =
-    (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) || super.hasSideEffects
+  override lazy val hasSideEffects: Boolean =
+    GpuAnsi.isIntervalOverflowChecked(dataType) || super.hasSideEffects
 
   override def doColumnar(lhs: BinaryOperable, rhs: BinaryOperable): ColumnVector = {
     val ret = super.doColumnar(lhs, rhs)
@@ -388,6 +393,9 @@ abstract class GpuSubtractBase extends CudfBinaryArithmetic with Serializable {
 
   override protected def astJitCompatible: Boolean =
     !failOnError && dataType.isInstanceOf[IntegralType]
+
+  override lazy val hasSideEffects: Boolean =
+    GpuAnsi.isIntervalOverflowChecked(dataType) || super.hasSideEffects
 
   private[this] def decimalOpOverflowCheck(
       lhs: BinaryOperable,
