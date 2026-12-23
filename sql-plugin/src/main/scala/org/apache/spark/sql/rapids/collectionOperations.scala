@@ -793,6 +793,10 @@ case class GpuMapFromEntries(child: Expression) extends GpuUnaryExpression with 
 
   private val mapKeyDedupPolicy = SQLConf.get.getConf(SQLConf.MAP_KEY_DEDUP_POLICY)
 
+  override lazy val hasSideEffects: Boolean =
+    mapKeyDedupPolicy.toString.toUpperCase == "EXCEPTION" ||
+      dataTypeDetails.forall(_._2) || super.hasSideEffects
+
   override def inputTypes: Seq[AbstractDataType] = Seq(ArrayType)
 
   @transient
@@ -1142,6 +1146,12 @@ case class GpuFloatArrayMax(child: Expression) extends GpuArrayMax(child){
 case class GpuArrayRepeat(left: Expression, right: Expression) extends GpuBinaryExpression {
 
   override def dataType: DataType = ArrayType(left.dataType, left.nullable)
+
+  override lazy val hasSideEffects: Boolean = super.hasSideEffects || (right match {
+    case GpuLiteral(null, _) => false
+    case GpuLiteral(count: Int, _) => count > 0
+    case _ => true
+  })
 
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
     // The primary issue of array_repeat is to workaround the null and negative count.
@@ -1638,6 +1648,8 @@ case class GpuArraysOverlap(left: Expression, right: Expression)
 case class GpuMapFromArrays(left: Expression, right: Expression) extends GpuBinaryExpression {
 
   private val mapKeyDedupPolicy = SQLConf.get.getConf(SQLConf.MAP_KEY_DEDUP_POLICY)
+
+  override def hasSideEffects: Boolean = true
 
   override def dataType: MapType = {
     MapType(

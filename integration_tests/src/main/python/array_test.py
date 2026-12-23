@@ -1271,3 +1271,28 @@ def test_map_from_arrays_length_exception():
             'map_from_arrays(array(1), a)').collect(),
         conf={'spark.sql.mapKeyDedupPolicy':'EXCEPTION'},
         error_message = "The key array and value array of MapData must have the same length")
+
+
+def test_array_repeat_side_effects_in_conditionals():
+    no_ansi_conf = {'spark.sql.ansi.enabled': 'false'}
+
+    def make_df(spark):
+        return spark.range(4).selectExpr(
+            'id',
+            'if(id = 0, 2, 2147483647) as cnt')
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).selectExpr(
+            'id',
+            'if(id = 0, array_repeat(id, cnt), null) as ar_if',
+            'case when id = 0 then array_repeat(id, cnt) end as ar_case',
+            'case when id > 100 then array_repeat(id, cnt) end as ar_empty',
+            'case when id > 100 then array_repeat(id, 1000000000) end as ar_large_lit_empty',
+            'case when id > 100 then array_repeat(id, 2147483647) end as ar_lit_empty'),
+        conf=no_ansi_conf)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark)
+            .where('id = 0 and size(array_repeat(id, cnt)) = 2')
+            .select('id'),
+        conf=no_ansi_conf)
