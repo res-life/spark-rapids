@@ -46,12 +46,19 @@ spark.cudf.sql.fileio.key2=value2
 
 Supply the implementation JAR to the driver and executors, for example with `spark-submit --jars`.
 The class must be a public concrete implementation of
-`com.nvidia.spark.rapids.jni.fileio.RapidsFileIO` and expose a public constructor with this
-signature in Java or its JVM equivalent.
+`com.nvidia.spark.rapids.jni.fileio.RapidsFileIO` and expose a public constructor with either of
+these signatures in Java or its JVM equivalent:
 
 ```java
+public StorageFileIO(java.util.Map<String, String> options,
+    org.apache.hadoop.conf.Configuration hadoopConf)
 public StorageFileIO(java.util.Map<String, String> options)
 ```
+
+When both constructors are defined, RAPIDS prefers `(Map, Configuration)` and passes the job's
+Hadoop configuration alongside the read-only options map. Otherwise, RAPIDS invokes `(Map)`.
+Custom classes are resolved from the Spark classloader first, falling back to the plugin's shim
+classloader when the class is packaged inside the plugin JAR.
 
 RAPIDS strips `spark.cudf.sql.fileio.` (or its legacy alias `spark.rapids.sql.fileio.`) and
 consumes the exact key `impl` to select the class.

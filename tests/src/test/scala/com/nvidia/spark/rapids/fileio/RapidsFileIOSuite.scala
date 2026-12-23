@@ -147,6 +147,40 @@ class RapidsFileIOSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  test("a custom implementation with (Map, Configuration) constructor receives job hadoopConf") {
+    val confOnly = classOf[HadoopConfAwareFileIO].getName
+    val dualCtor = classOf[DualConstructorFileIO].getName
+    for (impl <- Seq(confOnly, dualCtor)) {
+      val sqlConf = new SQLConf()
+      sqlConf.setConfString(prefix + "impl", impl)
+      sqlConf.setConfString(prefix + "opt1", "v1")
+      val config = new RapidsConf(sqlConf).fileIOConfig
+      val hadoop = new Configuration(false)
+      hadoop.set("fs.azure.account.auth.type", "SAS")
+      for (shipped <- Seq(config, SerializationUtils.clone(config), shipWithKryo(config))) {
+        val loaded = shipped.load(hadoop).asInstanceOf[HadoopConfAwareFileIO]
+        assert(loaded.options.asScala.toMap == Map("opt1" -> "v1"))
+        intercept[UnsupportedOperationException] { loaded.options.put("new", "value") }
+        assert(loaded.hadoopConf eq hadoop)
+        assert(loaded.hadoopConf.get("fs.azure.account.auth.type") == "SAS")
+      }
+    }
+
+    val resolverConf = new SQLConf()
+    resolverConf.setConfString(prefix + "impl", "ResolvingRapidsFileIO")
+    resolverConf.setConfString(prefix + "abfss.impl", dualCtor)
+    resolverConf.setConfString(prefix + "abfss.max.concurrency", "32")
+    val hadoop = new Configuration(false)
+    hadoop.set("fs.azure.account.key.acct.dfs.core.windows.net", "test-key")
+    val resolver = new RapidsConf(resolverConf).fileIOConfig
+      .load(hadoop).asInstanceOf[ResolvingRapidsFileIO]
+    val abfss = resolver.delegateFor(new Path("abfss://fs@acct.dfs.core.windows.net/a.parquet"))
+      .asInstanceOf[DualConstructorFileIO]
+    assert(abfss.options.asScala.toMap == Map("max.concurrency" -> "32"))
+    assert(abfss.hadoopConf eq hadoop)
+    assert(abfss.usedTwoArgCtor)
+  }
+
   test("legacy spark.rapids.sql.fileio.* options work and canonical spark.cudf.* wins") {
     val legacyOnly = new SQLConf()
     legacyOnly.setConfString(legacyPrefix + "impl", recording)
@@ -815,4 +849,19 @@ class FailingCloseWriteFileIO(options: JMap[String, String]) extends RecordingFi
     super.close()
     throw new java.io.IOException("Simulated FileIO close failure")
   }
+}
+
+class HadoopConfAwareFileIO(
+    options: JMap[String, String],
+    val hadoopConf: Configuration) extends RecordingFileIO(options)
+
+class DualConstructorFileIO(
+    options: JMap[String, String],
+    hadoopConf: Configuration,
+    val usedTwoArgCtor: Boolean) extends HadoopConfAwareFileIO(options, hadoopConf) {
+  def this(options: JMap[String, String], hadoopConf: Configuration) =
+    this(options, hadoopConf, true)
+
+  def this(options: JMap[String, String]) =
+    this(options, null, false)
 }
