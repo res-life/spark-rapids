@@ -317,7 +317,40 @@ case class GpuCaseWhen(
 
   import GpuExpressionWithSideEffectUtils._
 
-  override def children: Seq[Expression] = branches.flatMap(b => b._1 :: b._2 :: Nil) ++ elseValue
+  @transient override lazy val children: Seq[Expression] =
+    branches.flatMap(b => b._1 :: b._2 :: Nil) ++ elseValue
+
+  override def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): GpuCaseWhen = {
+    val numBranches = branches.length
+    var changed = false
+    val newBranches =
+      new scala.collection.mutable.ArrayBuffer[(Expression, Expression)](numBranches)
+    var i = 0
+    while (i < numBranches) {
+      val oldBranch = branches(i)
+      val newCond = newChildren(i * 2)
+      val newVal = newChildren(i * 2 + 1)
+      if ((newCond ne oldBranch._1) || (newVal ne oldBranch._2)) {
+        changed = true
+      }
+      newBranches += ((newCond, newVal))
+      i += 1
+    }
+    val newElse = if (elseValue.isDefined) {
+      val ne = newChildren(numBranches * 2)
+      if (ne ne elseValue.get) {
+        changed = true
+      }
+      Some(ne)
+    } else {
+      None
+    }
+    if (!changed) {
+      this
+    } else {
+      copy(branches = newBranches.toSeq, elseValue = newElse)
+    }
+  }
 
   // both then and else expressions should be considered.
   @transient
