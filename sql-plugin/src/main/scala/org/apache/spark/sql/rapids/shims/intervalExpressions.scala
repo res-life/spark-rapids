@@ -19,13 +19,14 @@ package org.apache.spark.sql.rapids.shims
 import java.math.BigInteger
 
 import ai.rapids.cudf.{BinaryOperable, ColumnVector, ColumnView, DType, Scalar}
-import com.nvidia.spark.rapids.{BoolUtils, GpuBinaryExpression, GpuColumnVector, GpuScalar}
+import com.nvidia.spark.rapids.{BoolUtils, GpuBinaryExpression, GpuColumnVector, GpuLiteral,
+  GpuScalar, NullUtilities}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.{Arithmetic, RoundMode}
 import com.nvidia.spark.rapids.shims.NullIntolerantShim
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ImplicitCastInputTypes}
-import org.apache.spark.sql.rapids.GpuDivModLike.makeZeroScalar
+import org.apache.spark.sql.rapids.GpuDivModLike.{isScalarZero, makeZeroScalar}
 import org.apache.spark.sql.types._
 
 object IntervalUtils {
@@ -303,6 +304,24 @@ object IntervalUtils {
       Arithmetic.round(t, RoundMode.HALF_UP)
     }
   }
+
+  private[shims] def isSafeMultiplyNum(expr: Expression): Boolean = expr match {
+    case GpuLiteral(null, _) => true
+    case GpuLiteral(v: Byte, _) => v == 0 || v == 1
+    case GpuLiteral(v: Short, _) => v == 0 || v == 1
+    case GpuLiteral(v: Int, _) => v == 0 || v == 1
+    case GpuLiteral(v: Long, _) => v == 0L || v == 1L
+    case _ => false
+  }
+
+  private[shims] def isSafeDivideNum(expr: Expression): Boolean = expr match {
+    case GpuLiteral(null, _) => true
+    case GpuLiteral(v: Byte, _) => v != 0 && v != -1
+    case GpuLiteral(v: Short, _) => v != 0 && v != -1
+    case GpuLiteral(v: Int, _) => v != 0 && v != -1
+    case GpuLiteral(v: Long, _) => v != 0L && v != -1L
+    case _ => false
+  }
 }
 
 /**
@@ -324,6 +343,9 @@ case class GpuMultiplyYMInterval(
   override def left: Expression = interval
 
   override def right: Expression = num
+
+  override lazy val hasSideEffects: Boolean =
+    super.hasSideEffects || !IntervalUtils.isSafeMultiplyNum(num)
 
   override def doColumnar(interval: GpuColumnVector, numScalar: GpuScalar): ColumnVector = {
     doColumnarImp(interval.getBase, numScalar.getBase, num.dataType)
@@ -399,6 +421,9 @@ case class GpuMultiplyDTInterval(
 
   override def right: Expression = num
 
+  override lazy val hasSideEffects: Boolean =
+    super.hasSideEffects || !IntervalUtils.isSafeMultiplyNum(num)
+
   override def doColumnar(interval: GpuColumnVector, numScalar: GpuScalar): ColumnVector = {
     doColumnarImp(interval.getBase, numScalar.getBase, num.dataType)
   }
@@ -442,6 +467,77 @@ case class GpuMultiplyDTInterval(
 
 }
 
+abstract class GpuDivideIntervalBase
+    extends GpuBinaryExpression with ImplicitCastInputTypes with NullIntolerantShim {
+  def interval: Expression
+  def num: Expression
+
+  override def left: Expression = interval
+  override def right: Expression = num
+  override def toString: String = s"$interval / $num"
+
+  override lazy val hasSideEffects: Boolean =
+    super.hasSideEffects || !IntervalUtils.isSafeDivideNum(num)
+
+  protected def doDivide(interval: BinaryOperable, numOperable: BinaryOperable,
+      numType: DataType): ColumnVector
+
+  private def checkColumnNoZero(cv: ColumnVector): Unit = {
+    withResource(makeZeroScalar(cv.getType)) { zero =>
+      if (cv.contains(zero)) {
+        throw RapidsErrorUtils.intervalDivByZeroError(origin)
+      }
+    }
+  }
+
+  override def doColumnar(interval: GpuColumnVector, numScalar: GpuScalar): ColumnVector = {
+    if (interval.numNulls() == interval.getRowCount || !numScalar.isValid) {
+      GpuColumnVector.columnVectorFromNull(interval.getRowCount.toInt, dataType)
+    } else {
+      if (isScalarZero(numScalar.getBase)) {
+        throw RapidsErrorUtils.intervalDivByZeroError(origin)
+      }
+      doDivide(interval.getBase, numScalar.getBase, num.dataType)
+    }
+  }
+
+  override def doColumnar(interval: GpuColumnVector, num: GpuColumnVector): ColumnVector = {
+    val rowCount = interval.getRowCount
+    val intervalNulls = interval.numNulls()
+    if (intervalNulls == rowCount || num.numNulls() == rowCount) {
+      GpuColumnVector.columnVectorFromNull(rowCount.toInt, dataType)
+    } else if (intervalNulls > 0) {
+      withResource(NullUtilities.mergeNulls(num.getBase, interval.getBase)) { nullMergedNum =>
+        checkColumnNoZero(nullMergedNum)
+        doDivide(interval.getBase, nullMergedNum, num.dataType)
+      }
+    } else {
+      checkColumnNoZero(num.getBase)
+      doDivide(interval.getBase, num.getBase, num.dataType)
+    }
+  }
+
+  override def doColumnar(intervalScalar: GpuScalar, num: GpuColumnVector): ColumnVector = {
+    if (!intervalScalar.isValid || num.numNulls() == num.getRowCount) {
+      GpuColumnVector.columnVectorFromNull(num.getRowCount.toInt, dataType)
+    } else {
+      checkColumnNoZero(num.getBase)
+      doDivide(intervalScalar.getBase, num.getBase, num.dataType)
+    }
+  }
+
+  override def doColumnar(numRows: Int, intervalScalar: GpuScalar,
+      numScalar: GpuScalar): ColumnVector = {
+    if (numRows == 0 || !intervalScalar.isValid || !numScalar.isValid) {
+      GpuColumnVector.columnVectorFromNull(numRows, dataType)
+    } else {
+      withResource(GpuColumnVector.from(intervalScalar, numRows)) { expandedLhs =>
+        doColumnar(expandedLhs, numScalar)
+      }
+    }
+  }
+}
+
 /**
  * Divide a day-time interval by a numeric with a HALF_UP mode:
  *   e.g.: 3 / 2 = 1.5 will be rounded to 2; -3 / 2 = -1.5 will be rounded to -2
@@ -457,44 +553,10 @@ case class GpuMultiplyDTInterval(
 case class GpuDivideYMInterval(
     interval: Expression,
     num: Expression)
-    extends GpuBinaryExpression with ImplicitCastInputTypes with NullIntolerantShim {
+    extends GpuDivideIntervalBase {
 
-  override def left: Expression = interval
-
-  override def right: Expression = num
-
-  override def doColumnar(interval: GpuColumnVector, numScalar: GpuScalar): ColumnVector = {
-    doColumnar(interval.getBase, numScalar.getBase, num.dataType)
-  }
-
-  override def doColumnar(interval: GpuColumnVector, num: GpuColumnVector): ColumnVector = {
-    doColumnar(interval.getBase, num.getBase, num.dataType)
-  }
-
-  override def doColumnar(intervalScalar: GpuScalar, num: GpuColumnVector): ColumnVector = {
-    doColumnar(intervalScalar.getBase, num.getBase, num.dataType)
-  }
-
-  override def doColumnar(numRows: Int, intervalScalar: GpuScalar,
-      numScalar: GpuScalar): ColumnVector = {
-    withResource(GpuColumnVector.from(intervalScalar, numRows)) { expandedLhs =>
-      doColumnar(expandedLhs, numScalar)
-    }
-  }
-
-  private def doColumnar(interval: BinaryOperable, numOperable: BinaryOperable,
+  override protected def doDivide(interval: BinaryOperable, numOperable: BinaryOperable,
       numType: DataType): ColumnVector = {
-    numOperable match {
-      case s: Scalar =>
-        withResource(makeZeroScalar(s.getType)) { zero =>
-          if (s.equals(zero)) throw RapidsErrorUtils.intervalDivByZeroError(origin)
-        }
-      case cv: ColumnVector =>
-        withResource(makeZeroScalar(cv.getType)) { zero =>
-          if (cv.contains(zero)) throw RapidsErrorUtils.intervalDivByZeroError(origin)
-        }
-    }
-
     numType match {
       case ByteType | ShortType | IntegerType | LongType =>
         // interval is int; num is byte, short, int or long
@@ -514,8 +576,6 @@ case class GpuDivideYMInterval(
     }
   }
 
-  override def toString: String = s"$interval / $num"
-
   override def inputTypes: Seq[AbstractDataType] = Seq(YearMonthIntervalType, NumericType)
 
   override def dataType: DataType = YearMonthIntervalType()
@@ -534,47 +594,9 @@ case class GpuDivideYMInterval(
 case class GpuDivideDTInterval(
     interval: Expression,
     num: Expression)
-    extends GpuBinaryExpression with ImplicitCastInputTypes with NullIntolerantShim {
+    extends GpuDivideIntervalBase {
 
-  override def left: Expression = interval
-
-  override def right: Expression = num
-
-  override def doColumnar(interval: GpuColumnVector, numScalar: GpuScalar): ColumnVector = {
-    withResource(makeZeroScalar(numScalar.getBase.getType)) { zeroScalar =>
-      if (numScalar.getBase.equals(zeroScalar)) {
-        throw RapidsErrorUtils.intervalDivByZeroError(origin)
-      }
-    }
-    doColumnar(interval.getBase, numScalar.getBase, num.dataType)
-  }
-
-  override def doColumnar(interval: GpuColumnVector, num: GpuColumnVector): ColumnVector = {
-    withResource(makeZeroScalar(num.getBase.getType)) { zeroScalar =>
-      if (num.getBase.contains(zeroScalar)) {
-        throw RapidsErrorUtils.intervalDivByZeroError(origin)
-      }
-    }
-    doColumnar(interval.getBase, num.getBase, num.dataType)
-  }
-
-  override def doColumnar(intervalScalar: GpuScalar, num: GpuColumnVector): ColumnVector = {
-    withResource(makeZeroScalar(num.getBase.getType)) { zeroScalar =>
-      if (num.getBase.contains(zeroScalar)) {
-        throw RapidsErrorUtils.intervalDivByZeroError(origin)
-      }
-    }
-    doColumnar(intervalScalar.getBase, num.getBase, num.dataType)
-  }
-
-  override def doColumnar(numRows: Int, intervalScalar: GpuScalar,
-      numScalar: GpuScalar): ColumnVector = {
-    withResource(GpuColumnVector.from(intervalScalar, numRows)) { expandedLhs =>
-      doColumnar(expandedLhs, numScalar)
-    }
-  }
-
-  private def doColumnar(interval: BinaryOperable, numOperable: BinaryOperable,
+  override protected def doDivide(interval: BinaryOperable, numOperable: BinaryOperable,
       numType: DataType): ColumnVector = {
     numType match {
       case ByteType | ShortType | IntegerType | LongType =>
@@ -595,8 +617,6 @@ case class GpuDivideDTInterval(
         s"Not support num type $numType in GpuDivideDTInterval")
     }
   }
-
-  override def toString: String = s"$interval / $num"
 
   override def inputTypes: Seq[AbstractDataType] = Seq(DayTimeIntervalType, NumericType)
 

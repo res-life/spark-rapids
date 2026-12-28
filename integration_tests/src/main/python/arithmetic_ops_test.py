@@ -1741,3 +1741,125 @@ def test_try_multiply_fallback_to_cpu(data_gen):
     assert_gpu_fallback_collect(
         lambda spark: binary_op_df(spark, data_gen).selectExpr(
             "try_multiply(a, b) as result"), "Multiply")
+
+
+def test_interval_math_side_effects_in_conditionals():
+    no_ansi_conf = {'spark.sql.ansi.enabled': 'false'}
+
+    def make_mul_div_df(spark):
+        return spark.range(4).selectExpr(
+            'id',
+            'cast(if(id = 3, 2147483647, id - 1) as int) as m',
+            "if(id >= 0, INTERVAL '1' YEAR, INTERVAL '2' YEAR) as ym",
+            "if(id >= 0, INTERVAL '1' DAY, INTERVAL '2' DAY) as dt")
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_mul_div_df(spark).selectExpr(
+            'id',
+            "cast(if(m <> 0, INTERVAL '1' YEAR / m, null) as bigint) as ym_div",
+            "if(m <> 0, INTERVAL '1' DAY / m, null) as dt_div",
+            "cast(if(m between -100 and 100, INTERVAL '1000' YEAR * m, null) as bigint) as ym_mul",
+            "if(m between -100 and 100, INTERVAL '1000000' DAY * m, null) as dt_mul",
+            "case when id > 100 then cast(ym / 0 as bigint) end as ym_zero_skip",
+            "case when id > 100 then cast(dt / 0 as bigint) end as dt_zero_skip",
+            "if(id > 100, dt / 0, null) as dt_zero_skip_if"),
+        conf=no_ansi_conf)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_mul_div_df(spark)
+            .where("m <> 0 and INTERVAL '1' DAY / m < INTERVAL '1' HOUR")
+            .select('id'),
+        conf=no_ansi_conf)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_mul_div_df(spark)
+            .where("m = 0 or INTERVAL '1' DAY / m < INTERVAL '1' HOUR")
+            .select('id'),
+        conf=no_ansi_conf)
+
+    def make_dt_overflow_df(spark):
+        schema = StructType([
+            StructField('id', IntegerType(), nullable=False),
+            StructField('dt', DayTimeIntervalType(), nullable=True)])
+        rows = [
+            (0, timedelta(microseconds=LONG_MIN)),
+            (1, timedelta(microseconds=LONG_MAX)),
+            (2, timedelta(seconds=10)),
+            (3, None)]
+        return spark.createDataFrame(rows, schema=schema)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_dt_overflow_df(spark).selectExpr(
+            'id',
+            'if(id <> 0, -dt, null) as neg_dt',
+            'if(id <> 0, abs(dt), null) as abs_dt',
+            "if(id <> 1, dt + INTERVAL '10' SECOND, null) as add_dt",
+            "if(id <> 0, dt - INTERVAL '10' SECOND, null) as sub_dt",
+            'if(id <> 0, dt * -1, null) as mul_neg1_dt',
+            'if(id <> 0, dt / -1, null) as div_neg1_dt',
+            'if(id <> 0, dt / 2, null) as div_safe_dt'),
+        conf=no_ansi_conf)
+
+    def make_ym_overflow_df(spark):
+        return spark.range(3).selectExpr(
+            'id',
+            'if(id = 0, cast(-2147483648 as interval month), '
+            'if(id = 1, cast(2147483647 as interval month), '
+            'cast(12 as interval month))) as ym')
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_ym_overflow_df(spark).selectExpr(
+            'id',
+            'cast(if(id <> 0, -ym, null) as bigint) as neg_ym',
+            'cast(if(id <> 0, abs(ym), null) as bigint) as abs_ym',
+            "cast(if(id <> 1, ym + INTERVAL '1' MONTH, null) as bigint) as add_ym",
+            "cast(if(id <> 0, ym - INTERVAL '1' MONTH, null) as bigint) as sub_ym",
+            'cast(if(id <> 0, ym * -1, null) as bigint) as mul_neg1_ym',
+            'cast(if(id <> 0, ym / -1, null) as bigint) as div_neg1_ym',
+            'cast(if(id <> 0, ym / 2, null) as bigint) as div_safe_ym'),
+        conf=no_ansi_conf)
+
+    assert_gpu_and_cpu_error(
+        lambda spark: make_mul_div_df(spark).selectExpr(
+            'if(m = 0, dt / m, null)').collect(),
+        conf=no_ansi_conf,
+        error_message=_arithmetic_exception_string)
+
+
+def test_interval_divide_null_by_zero():
+    no_ansi_conf = {'spark.sql.ansi.enabled': 'false'}
+
+    def make_df(spark):
+        return spark.range(4).selectExpr(
+            'id',
+            "if(id % 2 = 0, cast(null as interval day to second), INTERVAL '1' DAY) as dt",
+            "if(id % 2 = 0, cast(null as interval year to month), INTERVAL '1' YEAR) as ym",
+            'cast(id % 2 as int) as d')
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).selectExpr(
+            'id',
+            'dt / d as dt_col_div',
+            'cast(ym / d as bigint) as ym_col_div',
+            'cast(null as interval day to second) / d as dt_null_lhs',
+            'cast(cast(null as interval year to month) / d as bigint) as ym_null_lhs',
+            'if(id > 100, dt, cast(null as interval day to second)) / 0 as dt_all_null_zero',
+            'if(id > 100, dt, cast(null as interval day to second)) / cast(-0.0 as double) '
+            'as dt_all_null_neg_zero',
+            'cast(if(id > 100, ym, cast(null as interval year to month)) / 0 as bigint) '
+            'as ym_all_null_zero',
+            'cast(if(id > 100, ym, cast(null as interval year to month)) / '
+            'cast(-0.0 as double) as bigint) as ym_all_null_neg_zero'),
+        conf=no_ansi_conf)
+
+    assert_gpu_and_cpu_error(
+        lambda spark: make_df(spark).selectExpr(
+            'dt / cast(-0.0 as double)').collect(),
+        conf=no_ansi_conf,
+        error_message=_arithmetic_exception_string)
+
+    assert_gpu_and_cpu_error(
+        lambda spark: make_df(spark).selectExpr(
+            'dt / if(id % 2 = 0, cast(1.0 as double), cast(-0.0 as double))').collect(),
+        conf=no_ansi_conf,
+        error_message=_arithmetic_exception_string)

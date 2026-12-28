@@ -2110,6 +2110,8 @@ case class GpuStringToMap(strExpr: Expression,
   override def children: Seq[Expression] = Seq(strExpr, pairDelimExpr, keyValueDelimExpr)
   override def nullable: Boolean = children.head.nullable
   override def foldable: Boolean = children.forall(_.foldable)
+  override lazy val hasSideEffects: Boolean =
+    GpuCreateMap.exceptionOnDupKeys || super.hasSideEffects
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     withResourceIfAllowed(strExpr.columnarEvalAny(batch)) {

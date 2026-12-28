@@ -21,7 +21,7 @@ from conftest import is_databricks_runtime
 from marks import allow_non_gpu, datagen_overrides, disable_ansi_mode, ignore_order, \
     validate_execs_in_gpu_plan
 from spark_session import *
-from pyspark.sql.functions import create_map, col, lit, row_number
+from pyspark.sql.functions import create_map, col, expr, lit, row_number
 from pyspark.sql.types import *
 from pyspark.sql.types import IntegralType
 from pyspark.sql.window import Window
@@ -999,3 +999,61 @@ def test_try_element_at_map_missing_keys(data_gen):
         lambda spark: two_col_df(spark, data_gen, missing_keys).selectExpr(
             'try_element_at(a, b)'),
         conf=ansi_enabled_conf)
+
+
+@pytest.mark.parametrize('policy', ['EXCEPTION', 'LAST_WIN'])
+def test_map_builders_side_effects_in_conditionals(policy):
+    conf = {
+        'spark.sql.ansi.enabled': 'false',
+        'spark.sql.mapKeyDedupPolicy': policy
+    }
+
+    def make_df(spark):
+        return spark.range(4).selectExpr(
+            'id',
+            "if(id = 0, 'a:1,b:2', 'a:1,a:2') as s",
+            "if(id = 0, array(struct(1 as k, 'a' as v), struct(2 as k, 'b' as v)), "
+            "  if(id = 1, array(struct(cast(null as int) as k, 'a' as v)), "
+            "             array(struct(1 as k, 'a' as v), struct(1 as k, 'b' as v)))) as entries",
+            'if(id = 0, array(1, 2), if(id = 1, array(cast(null as int), 2), '
+            '  if(id = 2, array(1, 1), array(1)))) as keys',
+            "array('x', 'y') as vals",
+            'if(id = 0, 1, cast(null as int)) as maybe_null_key')
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).selectExpr(
+            'id',
+            'case when id = 0 then str_to_map(s) end as stm_case',
+            'if(id = 0, str_to_map(s), null) as stm_if',
+            'case when id > 100 then str_to_map(s) end as stm_empty',
+            'case when id = 0 then map_from_entries(entries) end as mfe_case',
+            'if(id = 0, map_from_entries(entries), null) as mfe_if',
+            'case when id > 100 then map_from_entries(entries) end as mfe_empty',
+            'case when id = 0 then map_from_arrays(keys, vals) end as mfa_case',
+            'if(id = 0, map_from_arrays(keys, vals), null) as mfa_if',
+            'case when id > 100 then map_from_arrays(keys, vals) end as mfa_empty',
+            "if(id = 0, map(maybe_null_key, 'v'), null) as cm_if",
+            "case when id = 0 then map(maybe_null_key, 'v') end as cm_case",
+            "if(id > 100, map(1, s, 1, s), null) as cm_dup"),
+        conf=conf)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark)
+            .where("id = 0 and str_to_map(s)['a'] = '1' "
+                   "and map_from_entries(entries)[1] = 'a' "
+                   "and map_from_arrays(keys, vals)[1] = 'x'")
+            .select('id'),
+        conf=conf)
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark)
+            .groupBy((col('id') % 2).alias('g'))
+            .agg(expr('first(case when id = 0 then map_from_entries(entries) end, true) as m'))
+            .orderBy('g'),
+        conf=conf)
+
+    assert_gpu_and_cpu_error(
+        lambda spark: make_df(spark).selectExpr(
+            'case when id = 1 then map_from_entries(entries) end').collect(),
+        conf=conf,
+        error_message='null as map key')

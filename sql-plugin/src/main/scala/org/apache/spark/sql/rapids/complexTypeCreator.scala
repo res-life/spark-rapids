@@ -104,7 +104,8 @@ case class GpuCreateMap(
   }
 
   override lazy val hasSideEffects: Boolean =
-    GpuCreateMap.exceptionOnDupKeys || super.hasSideEffects
+    keys.exists(_.nullable) || (keys.size > 1 && GpuCreateMap.exceptionOnDupKeys) ||
+      super.hasSideEffects
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     val numRows = batch.numRows()
