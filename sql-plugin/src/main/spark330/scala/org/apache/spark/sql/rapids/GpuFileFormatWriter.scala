@@ -268,7 +268,8 @@ object GpuFileFormatWriter extends Logging {
       }
       // distinct: a reused descendant reached via multiple GpuExec roots must be
       // excluded once, not once per path (double-exclusion would under-count).
-      val excludeMetrics = collectExcludeMetrics(plan, Set.empty).distinct
+      val excludeMetrics = collectExcludeMetrics(plan, Set.empty)
+        .filter(_ ne NoopMetric).distinct
 
       // SPARK-41448 map reduce job IDs need to consistent across attempts for correctness
       val jobTrackerId = SparkHadoopWriterUtils.createJobTrackerID(new Date)
