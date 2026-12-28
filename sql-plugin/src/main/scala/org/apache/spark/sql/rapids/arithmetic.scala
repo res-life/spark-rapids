@@ -545,29 +545,12 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
 
 object GpuDivModLike {
   def replaceZeroWithNull(v: ColumnVector): ColumnVector = {
-    var zeroScalar: Scalar = null
-    var nullScalar: Scalar = null
-    var zeroVec: ColumnVector = null
-    var nullVec: ColumnVector = null
-    try {
-      val dtype = v.getType
-      zeroScalar = makeZeroScalar(dtype)
-      nullScalar = Scalar.fromNull(dtype)
-      zeroVec = ColumnVector.fromScalar(zeroScalar, 1)
-      nullVec = ColumnVector.fromScalar(nullScalar, 1)
-      v.findAndReplaceAll(zeroVec, nullVec)
-    } finally {
-      if (zeroScalar != null) {
-        zeroScalar.close()
-      }
-      if (nullScalar != null) {
-        nullScalar.close()
-      }
-      if (zeroVec != null) {
-        zeroVec.close()
-      }
-      if (nullVec != null) {
-        nullVec.close()
+    val dtype = v.getType
+    withResource(makeZeroScalar(dtype)) { zeroScalar =>
+      withResource(Scalar.fromNull(dtype)) { nullScalar =>
+        withResource(v.equalTo(zeroScalar)) { isZero =>
+          isZero.ifElse(nullScalar, v)
+        }
       }
     }
   }
