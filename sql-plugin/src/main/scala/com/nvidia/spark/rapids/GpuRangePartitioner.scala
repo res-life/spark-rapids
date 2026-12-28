@@ -82,26 +82,37 @@ object GpuRangePartitioner {
       candidates: ArrayBuffer[(InternalRow, Float)],
       partitions: Int,
       ordering: Ordering[InternalRow]): Array[InternalRow] = {
-    val ordered = candidates.sortBy(_._1)(ordering)
-    val numCandidates = ordered.size
-    val sumWeights = ordered.map(_._2.toDouble).sum
+    val numCandidates = candidates.size
+    if (numCandidates == 0) return Array.empty[InternalRow]
+    val ordered = candidates.toArray
+    java.util.Arrays.sort(ordered, new java.util.Comparator[(InternalRow, Float)] {
+      override def compare(a: (InternalRow, Float), b: (InternalRow, Float)): Int =
+        ordering.compare(a._1, b._1)
+    })
+    var sumWeights = 0.0
+    var k = 0
+    while (k < numCandidates) {
+      sumWeights += ordered(k)._2.toDouble
+      k += 1
+    }
     val step = sumWeights / partitions
     var cumWeight = 0.0
     var target = step
-    val bounds = ArrayBuffer.empty[InternalRow]
+    val bounds = new ArrayBuffer[InternalRow](math.max(0, partitions - 1))
     var i = 0
     var j = 0
-    var previousBound = Option.empty[InternalRow]
+    var previousBound: InternalRow = null
     while ((i < numCandidates) && (j < partitions - 1)) {
-      val (key, weight) = ordered(i)
-      cumWeight += weight
+      val pair = ordered(i)
+      val key = pair._1
+      cumWeight += pair._2
       if (cumWeight >= target) {
         // Skip duplicate values.
-        if (previousBound.isEmpty || ordering.gt(key, previousBound.get)) {
+        if (previousBound == null || ordering.gt(key, previousBound)) {
           bounds += key
           target += step
           j += 1
-          previousBound = Some(key)
+          previousBound = key
         }
       }
       i += 1
