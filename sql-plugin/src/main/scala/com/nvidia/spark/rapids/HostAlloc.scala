@@ -98,15 +98,25 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
     }
     val metrics = GpuTaskMetrics.get
     metrics.decHostBytesAllocated(amount, isPinned = true)
-    logTrace(getHostAllocMetricsLogStr(metrics))
-    RmmSpark.cpuDeallocate(ptr, amount)
+    if (log.isTraceEnabled) {
+      logTrace(getHostAllocMetricsLogStr(metrics))
+    }
+    RmmSpark.cpuReleaseFence()
+    if (!RmmSpark.canSkipCpuRmmFastPath) {
+      RmmSpark.cpuDeallocate(ptr, amount)
+    }
   }
 
   protected final def releaseNonPinned(ptr: Long, amount: Long): Unit = {
     val metrics = GpuTaskMetrics.get
     metrics.decHostBytesAllocated(amount, isPinned = false)
-    logTrace(getHostAllocMetricsLogStr(metrics))
-    RmmSpark.cpuDeallocate(ptr, amount)
+    if (log.isTraceEnabled) {
+      logTrace(getHostAllocMetricsLogStr(metrics))
+    }
+    RmmSpark.cpuReleaseFence()
+    if (!RmmSpark.canSkipCpuRmmFastPath) {
+      RmmSpark.cpuDeallocate(ptr, amount)
+    }
   }
 
   private def releaseRawAllocation(ptr: Long, amount: Long): Unit = {
@@ -268,36 +278,83 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
     (ret.map(_.buffer), shouldRetry)
   }
 
+  private def tryAllocFastPath(
+      amount: Long,
+      preferPinned: Boolean): Option[HostMemoryBuffer] = {
+    if (!RmmSpark.canSkipCpuRmmFastPath || BOOKKEEP_MEMORY) {
+      return None
+    }
+    val fastResult = (
+      if (preferPinned) {
+        tryAllocPinned(amount).map(HostAllocResult(_, isPinned = true))
+      } else {
+        tryAllocNonPinned(amount).map(HostAllocResult(_, isPinned = false))
+      }).orElse {
+      if (preferPinned) {
+        tryAllocNonPinned(amount).map(HostAllocResult(_, isPinned = false))
+      } else {
+        tryAllocPinned(amount).map(HostAllocResult(_, isPinned = true))
+      }
+    }
+    fastResult.map { case HostAllocResult(buffer, isPinned) =>
+      val metrics = GpuTaskMetrics.get
+      metrics.incHostBytesAllocated(amount, isPinned)
+      AllocationRetryCoverageTracker.checkHostAllocation()
+      if (log.isTraceEnabled) {
+        logTrace(getHostAllocMetricsLogStr(metrics))
+      }
+      buffer
+    }
+  }
+
   def tryAlloc(amount: Long, preferPinned: Boolean = true): Option[HostMemoryBuffer] = {
     if (canNeverSucceed(amount, preferPinned)) {
       return None
     }
-    var shouldRetry = true
-    var ret = Option.empty[HostMemoryBuffer]
-    while (shouldRetry) {
-      val (r, sr) = tryAllocInternal(amount, preferPinned, blocking = false)
-      ret = r
-      shouldRetry = sr
+    val fast = tryAllocFastPath(amount, preferPinned)
+    if (fast.isDefined) {
+      return fast
     }
-    ret
+    RmmSpark.cpuSlowPathCount.incrementAndGet()
+    try {
+      var shouldRetry = true
+      var ret = Option.empty[HostMemoryBuffer]
+      while (shouldRetry) {
+        val (r, sr) = tryAllocInternal(amount, preferPinned, blocking = false)
+        ret = r
+        shouldRetry = sr
+      }
+      ret
+    } finally {
+      RmmSpark.cpuSlowPathCount.decrementAndGet()
+    }
   }
 
   def alloc(amount: Long, preferPinned: Boolean = true): HostMemoryBuffer = {
     checkSize(amount, preferPinned)
-    var ret = Option.empty[HostMemoryBuffer]
-    var count = 0
-    while (ret.isEmpty && count < 1000) {
-      val (r, _) = tryAllocInternal(amount, preferPinned, blocking = true)
-      ret = r
-      count += 1
+    val fast = tryAllocFastPath(amount, preferPinned)
+    if (fast.isDefined) {
+      return fast.get
     }
-    if (ret.isEmpty) {
-      // This can happen if someone broke the rules and not all host memory is
-      // spillable when doing an allocation, like if not all of the code has
-      // been updated yet.
-      throw new CpuRetryOOM("Could not complete allocation after 1000 retries")
+    RmmSpark.cpuSlowPathCount.incrementAndGet()
+    try {
+      var ret = Option.empty[HostMemoryBuffer]
+      var count = 0
+      while (ret.isEmpty && count < 1000) {
+        val (r, _) = tryAllocInternal(amount, preferPinned, blocking = true)
+        ret = r
+        count += 1
+      }
+      if (ret.isEmpty) {
+        // This can happen if someone broke the rules and not all host memory is
+        // spillable when doing an allocation, like if not all of the code has
+        // been updated yet.
+        throw new CpuRetryOOM("Could not complete allocation after 1000 retries")
+      }
+      ret.get
+    } finally {
+      RmmSpark.cpuSlowPathCount.decrementAndGet()
     }
-    ret.get
   }
 
   override def allocate(amount: Long, preferPinned: Boolean): HostMemoryBuffer =
